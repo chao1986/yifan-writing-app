@@ -3,6 +3,7 @@ use keyring::Entry;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -122,8 +123,14 @@ struct ReviewSuggestion {
     reason: String,
     #[serde(default)]
     location: String,
+    // Which copy of `original` this suggestion edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     occurrence: Option<u32>,
+    // Which copy of `replacement` the accepted edit produced. Needed to undo the
+    // edit after a reload, because the replacement may repeat a different number
+    // of times than the original did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_occurrence: Option<u32>,
     #[serde(default = "pending_status")]
     status: String,
 }
@@ -613,7 +620,7 @@ fn history_entry(
         title: metadata.title.clone(),
         requirements: metadata.requirements.clone(),
         review_prompt: metadata.review_prompt.clone(),
-        content: content.trim().to_string(),
+        content: content.to_string(),
         suggestions,
     }
 }
@@ -645,7 +652,7 @@ fn rebuild_history(directory: &Path, metadata: &EssayMetadata) -> EssayHistory {
             title: metadata.title.clone(),
             requirements: metadata.requirements.clone(),
             review_prompt: metadata.review_prompt.clone(),
-            content: content.trim().to_string(),
+            content,
             suggestions,
         });
     }
@@ -816,6 +823,7 @@ fn build_review_user_prompt(
             .join("\n\n");
         sections.push(format!("【此前完整修改历程】\n{entries}"));
     }
+    sections.push("【排版保留规则】\n请保留原文的回车位置、换行数量和段落结构，不合并或拆分段落。每条修改建议的 replacement 必须与 original 按原有换行逐行对应；跨段落建议也必须保留段间空行。".to_string());
     sections.push(format!("【当前待批改正文】\n{content}"));
     sections.join("\n\n")
 }
@@ -830,7 +838,7 @@ fn build_local_edit_user_prompt(
     history: &EssayHistory,
 ) -> String {
     format!(
-        "{}\n\n【本次局部修改】\n用户选中的原文：\n{}\n\n用户的直接要求：\n{}\n\n请只改写选中的原文。不要扩写选区之外的内容，不要改变作文中的事实，返回可直接替换选区的文字。",
+        "{}\n\n【本次局部修改】\n用户选中的原文：\n{}\n\n用户的直接要求：\n{}\n\n请只改写选中的原文。不要扩写选区之外的内容，不要改变作文中的事实，返回可直接替换选区的文字。必须保留选区中的回车位置、空行和段落结构，按原有换行逐行改写，不合并或拆分段落。",
         build_review_user_prompt(title, requirements, review_prompt, content, history),
         selected_text,
         instruction
@@ -868,6 +876,7 @@ fn normalize_suggestions(
     content: &str,
     suggestions: Vec<ReviewSuggestion>,
 ) -> Vec<ReviewSuggestion> {
+    let mut seen: HashMap<String, u32> = HashMap::new();
     suggestions
         .into_iter()
         .enumerate()
@@ -876,7 +885,6 @@ fn normalize_suggestions(
             suggestion.replacement = suggestion.replacement.trim().to_string();
             suggestion.reason = suggestion.reason.trim().to_string();
             suggestion.location = suggestion.location.trim().to_string();
-            suggestion.occurrence = None;
             suggestion.kind = if suggestion.kind.trim().is_empty() {
                 "语句替换".to_string()
             } else {
@@ -886,10 +894,21 @@ fn normalize_suggestions(
             if suggestion.id.trim().is_empty() {
                 suggestion.id = format!("s{:02}", index + 1);
             }
-            (!suggestion.original.is_empty()
-                && !suggestion.replacement.is_empty()
-                && content.contains(&suggestion.original))
-            .then_some(suggestion)
+            if suggestion.original.is_empty() || suggestion.replacement.is_empty() {
+                return None;
+            }
+            // Two suggestions may quote the same sentence. Hand each one its own
+            // occurrence in listed order so the frontend edits the right copy,
+            // and drop the extras once the essay runs out of copies.
+            let slot = seen.entry(suggestion.original.clone()).or_insert(0);
+            let occurrence = *slot;
+            if occurrence as usize >= content.matches(&suggestion.original).count() {
+                return None;
+            }
+            *slot += 1;
+            suggestion.occurrence = Some(occurrence);
+            suggestion.applied_occurrence = None;
+            Some(suggestion)
         })
         .collect()
 }
@@ -1149,7 +1168,7 @@ fn save_new_draft(app: AppHandle, input: DraftInput) -> Result<EssayDetail, Stri
         &metadata.requirements,
         &metadata.review_prompt,
     )?;
-    let content = input.content.trim().to_string();
+    let content = input.content;
     fs::write(draft_path(&directory, metadata.current_version), &content)
         .map_err(|error| error.to_string())?;
     write_json(&metadata_path(&directory), &metadata)?;
@@ -1180,7 +1199,7 @@ async fn review_essay(app: AppHandle, input: ReviewInput) -> Result<EssayDetail,
     let api_key = get_api_key(&settings)?;
     let directory = essay_directory(&settings, &input.essay_id)?;
     let mut metadata = read_metadata(&directory)?;
-    let content = input.content.trim().to_string();
+    let content = input.content;
     let requirements = metadata.requirements.clone();
     let review_prompt = metadata.review_prompt.clone();
     let history = append_history(
@@ -1277,7 +1296,7 @@ async fn request_local_edit(
         return Err("已定稿作文不能继续修改。".to_string());
     }
 
-    let content = input.content.trim().to_string();
+    let content = input.content;
     let selected_text = input.selected_text.trim().to_string();
     let instruction = input.instruction.trim().to_string();
     if selected_text.is_empty() {
@@ -1353,6 +1372,7 @@ async fn request_local_edit(
         reason: format!("你的要求：{}\nAI 说明：{}", instruction, model_reason),
         location: "选中内容".to_string(),
         occurrence: Some(input.occurrence),
+        applied_occurrence: None,
         status: pending_status(),
     };
     let action = format!("局部 AI 修改：{}", truncate(&instruction, 80));
@@ -1483,8 +1503,8 @@ fn save_as_new_version(app: AppHandle, input: RevisionInput) -> Result<EssayDeta
     if metadata.status == "已定稿" {
         return Err("已定稿作文不能继续修改。".to_string());
     }
-    let content = input.content.trim().to_string();
-    if content.is_empty() {
+    let content = input.content;
+    if content.trim().is_empty() {
         return Err("作文正文不能为空。".to_string());
     }
     let previous_review = ReviewFile {
@@ -1599,7 +1619,8 @@ fn save_revision(app: AppHandle, input: RevisionInput) -> Result<EssayDetail, St
         return Err("当前版本已发生变化，请重新打开作文。".to_string());
     }
 
-    let content = input.content.trim().to_string();
+    ensure_non_empty(&metadata.title, &input.content)?;
+    let content = input.content;
     fs::write(draft_path(&directory, input.version), &content)
         .map_err(|error| error.to_string())?;
     let review = ReviewFile {
@@ -1644,7 +1665,8 @@ fn finalize_essay(app: AppHandle, input: RevisionInput) -> Result<EssayDetail, S
         return Err("当前版本已发生变化，请重新打开作文。".to_string());
     }
 
-    let content = input.content.trim().to_string();
+    ensure_non_empty(&metadata.title, &input.content)?;
+    let content = input.content;
     fs::write(draft_path(&directory, input.version), &content)
         .map_err(|error| error.to_string())?;
     fs::write(directory.join("final.md"), &content).map_err(|error| error.to_string())?;
@@ -2005,6 +2027,7 @@ mod tests {
                     reason: "细节更具体".to_string(),
                     location: "第 1 句".to_string(),
                     occurrence: None,
+                    applied_occurrence: None,
                     status: "accepted".to_string(),
                 }],
             }],
@@ -2055,6 +2078,7 @@ mod tests {
                     reason: "错字".to_string(),
                     location: "第 1 句".to_string(),
                     occurrence: None,
+                    applied_occurrence: None,
                     status: pending_status(),
                 },
                 ReviewSuggestion {
@@ -2065,6 +2089,7 @@ mod tests {
                     reason: "无".to_string(),
                     location: String::new(),
                     occurrence: None,
+                    applied_occurrence: None,
                     status: pending_status(),
                 },
             ],
@@ -2072,6 +2097,82 @@ mod tests {
         assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0].id, "s01");
         assert_eq!(suggestions[0].original, "坚难");
+        assert_eq!(suggestions[0].occurrence, Some(0));
+    }
+
+    #[test]
+    fn remembers_where_an_accepted_edit_landed_across_a_reload() {
+        let directory =
+            std::env::temp_dir().join(format!("yifan-applied-test-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&directory).unwrap();
+        let review = ReviewFile {
+            version: 1,
+            created_at: now(),
+            suggestions: vec![ReviewSuggestion {
+                id: "s01".to_string(),
+                kind: "语句替换".to_string(),
+                original: "甲。".to_string(),
+                replacement: "乙。".to_string(),
+                reason: "重复".to_string(),
+                location: String::new(),
+                occurrence: Some(1),
+                applied_occurrence: Some(0),
+                status: "accepted".to_string(),
+            }],
+        };
+        write_json(&review_path(&directory, 1), &review).unwrap();
+        let loaded = read_review(&directory, 1);
+        assert_eq!(loaded[0].occurrence, Some(1));
+        assert_eq!(loaded[0].applied_occurrence, Some(0));
+
+        // Older review files predate the field and must still load.
+        fs::write(
+            review_path(&directory, 2),
+            r#"{"version":2,"createdAt":"2026-01-01T00:00:00Z","suggestions":[{"id":"s01","kind":"错别字","original":"坚难","replacement":"艰难","reason":"错字","location":"","status":"accepted"}]}"#,
+        )
+        .unwrap();
+        let legacy = read_review(&directory, 2);
+        assert_eq!(legacy[0].occurrence, None);
+        assert_eq!(legacy[0].applied_occurrence, None);
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn gives_each_repeated_quote_its_own_occurrence() {
+        let suggestion = |id: &str, original: &str, replacement: &str| ReviewSuggestion {
+            id: id.to_string(),
+            kind: "语句替换".to_string(),
+            original: original.to_string(),
+            replacement: replacement.to_string(),
+            reason: "重复".to_string(),
+            location: String::new(),
+            occurrence: None,
+            applied_occurrence: None,
+            status: pending_status(),
+        };
+        let suggestions = normalize_suggestions(
+            "他很高兴。中间。他很高兴。",
+            vec![
+                suggestion("s01", "他很高兴。", "他喜不自胜。"),
+                suggestion("s02", "他很高兴。", "他眉梢都扬了起来。"),
+                // Only two copies exist, so the third has nothing left to edit.
+                suggestion("s03", "他很高兴。", "他乐开了花。"),
+                suggestion("s04", "中间。", "中间段。"),
+            ],
+        );
+        let addressed: Vec<_> = suggestions
+            .iter()
+            .map(|item| (item.id.as_str(), item.occurrence))
+            .collect();
+        assert_eq!(
+            addressed,
+            vec![
+                ("s01", Some(0)),
+                ("s02", Some(1)),
+                ("s04", Some(0)),
+            ]
+        );
     }
 
     #[test]
@@ -2121,6 +2222,37 @@ mod tests {
         assert!(prompt.contains("B：我独自走在安静的路上。"));
         assert!(prompt.contains("C：夜色里，我独自走在安静的路上。"));
 
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn history_preserves_returns_blank_lines_and_indentation() {
+        let directory =
+            std::env::temp_dir().join(format!("yifan-layout-test-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&directory).unwrap();
+        let metadata = EssayMetadata {
+            id: "essay-layout".to_string(),
+            title: "段落保留".to_string(),
+            tags: Vec::new(),
+            requirements: String::new(),
+            review_prompt: String::new(),
+            status: "修改中".to_string(),
+            current_version: 1,
+            created_at: now(),
+            updated_at: now(),
+        };
+        let content = "\r\n　　第一段。\r\n第二行。\r\n\r\n\r\n\t第二段。\r\n";
+        fs::write(draft_path(&directory, 1), content).unwrap();
+        let rebuilt = rebuild_history(&directory, &metadata);
+        assert_eq!(rebuilt.entries[0].content, content);
+        append_history(
+            &directory,
+            &metadata,
+            history_entry(1, "保存修改", &metadata, content, Vec::new()),
+        )
+        .unwrap();
+        let loaded = read_history(&directory, &metadata).unwrap();
+        assert_eq!(loaded.entries.last().unwrap().content, content);
         fs::remove_dir_all(directory).unwrap();
     }
 }

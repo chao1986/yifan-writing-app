@@ -1150,6 +1150,24 @@ label textarea:focus {
   font: 13px ui-monospace, monospace;
 }
 
+.paper-heading-title {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.review-word-count {
+  flex-shrink: 0;
+  color: var(--ui-text-secondary);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .review-page {
   display: flex;
   min-height: 0;
@@ -1756,6 +1774,16 @@ button.version-node:hover {
 .essay-copy p {
   margin: 0 0 1.35em;
   text-indent: 2em;
+}
+
+.essay-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.annotated-editor.essay-copy {
+  width: 100%;
+  min-height: 0;
 }
 
 .review-mark {
@@ -3091,6 +3119,53 @@ button.version-node:hover {
   gap: 10px;
   color: #7f90a7;
   background: #050711;
+}
+
+.crash-screen {
+  display: flex;
+  width: 100vw;
+  height: 100vh;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 40px;
+  text-align: center;
+  color: #dcecf7;
+  background: #050711;
+}
+
+.crash-screen strong {
+  color: var(--red);
+  font-size: 19px;
+}
+
+.crash-screen p {
+  max-width: 520px;
+  margin: 0;
+  color: #7f90a7;
+  font-size: 14px;
+}
+
+.crash-screen code {
+  max-width: 640px;
+  max-height: 180px;
+  overflow: auto;
+  padding: 12px 14px;
+  border: 1px solid rgb(255 111 139 / 45%);
+  border-radius: 10px;
+  color: #ffb3c2;
+  font-size: 13px;
+  text-align: left;
+  white-space: pre-wrap;
+}
+
+.crash-screen button {
+  padding: 10px 20px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: #dcecf7;
+  background: rgb(9 15 29 / 94%);
 }
 
 .spin {

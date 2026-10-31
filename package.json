@@ -8,6 +8,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "test:frontend": "node --experimental-strip-types --test tests/*.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

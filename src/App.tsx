@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Bot,
@@ -41,6 +41,8 @@ import {
 
 import './App.css';
 import { desktopApi } from './lib/api';
+import { applyEdits, countEssayCharacters, findOccurrence, preserveLineBreaks, readEditableText } from './lib/essayText';
+import type { TextEdit } from './lib/essayText';
 import type {
   EssayDetail,
   EssaySummary,
@@ -89,19 +91,6 @@ function countOccurrences(text: string, target: string) {
     cursor = index + target.length;
   }
   return count;
-}
-
-function replaceOccurrence(text: string, target: string, replacement: string, occurrence = 0) {
-  let cursor = 0;
-  for (let index = 0; index <= occurrence; index += 1) {
-    const match = text.indexOf(target, cursor);
-    if (match < 0) return text;
-    if (index === occurrence) {
-      return `${text.slice(0, match)}${replacement}${text.slice(match + target.length)}`;
-    }
-    cursor = match + target.length;
-  }
-  return text;
 }
 
 function uniqueTags(tags: string[]) {
@@ -289,12 +278,12 @@ function CommonTagsEditor({
   );
 }
 
-function findMatches(paragraph: string, suggestions: ReviewSuggestion[]) {
+function findMatches(content: string, suggestions: ReviewSuggestion[]) {
   const candidates = suggestions
     .filter((suggestion) => suggestion.status !== 'accepted')
     .map((suggestion) => ({
       suggestion,
-      index: paragraph.indexOf(suggestion.original),
+      index: findOccurrence(content, suggestion.original, suggestion.occurrence),
     }))
     .filter((match) => match.index >= 0)
     .sort((left, right) => left.index - right.index);
@@ -309,7 +298,7 @@ function findMatches(paragraph: string, suggestions: ReviewSuggestion[]) {
   return matches;
 }
 
-function AnnotatedArticle({
+const AnnotatedArticle = memo(function AnnotatedArticle({
   content,
   suggestions,
   activeId,
@@ -320,34 +309,25 @@ function AnnotatedArticle({
   activeId: string;
   onSelect: (id: string) => void;
 }) {
-  return (
-    <article className="essay-copy">
-      {content.split(/\n\s*\n/).map((paragraph, paragraphIndex) => {
-        const matches = findMatches(paragraph, suggestions);
-        const nodes: React.ReactNode[] = [];
-        let cursor = 0;
-        matches.forEach(({ suggestion, index }) => {
-          nodes.push(paragraph.slice(cursor, index));
-          nodes.push(
-            <button
-              type="button"
-              key={suggestion.id}
-              className={`review-mark kind-${suggestion.kind} is-${suggestion.status} ${activeId === suggestion.id ? 'is-active' : ''}`}
-              onClick={() => onSelect(suggestion.id)}
-            >
-              {suggestion.original}
-            </button>,
-          );
-          cursor = index + suggestion.original.length;
-        });
-        nodes.push(paragraph.slice(cursor));
-        return (
-          <p key={`${paragraphIndex}-${paragraph.slice(0, 12)}`}>{nodes}</p>
-        );
-      })}
-    </article>
-  );
-}
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  findMatches(content, suggestions).forEach(({ suggestion, index }) => {
+    nodes.push(content.slice(cursor, index));
+    nodes.push(
+      <button
+        type="button"
+        key={suggestion.id}
+        className={`review-mark kind-${suggestion.kind} is-${suggestion.status} ${activeId === suggestion.id ? 'is-active' : ''}`}
+        onClick={() => onSelect(suggestion.id)}
+      >
+        {suggestion.original}
+      </button>,
+    );
+    cursor = index + suggestion.original.length;
+  });
+  nodes.push(content.slice(cursor));
+  return <>{nodes}{/[\r\n]$/.test(content) ? <br data-editor-tail="" /> : null}</>;
+});
 
 function Sidebar({
   screen,
@@ -736,7 +716,7 @@ function NewEssayScreen({
           <h1>新建作文</h1>
           <p>输入题目、作文要求和这篇的批改提示词。草稿将保存为 Markdown 文件。</p>
         </div>
-        <div className="word-count">{content.replace(/\s/g, '').length} 字</div>
+        <div className="word-count">{countEssayCharacters(content)} 字</div>
       </header>
 
       <div className="compose-grid">
@@ -828,6 +808,7 @@ function ReviewScreen({
 }) {
   const [detail, setDetail] = useState(initial);
   const [content, setContent] = useState(initial.content);
+  const [editingWordCount, setEditingWordCount] = useState<{ source: string; count: number } | null>(null);
   const [suggestions, setSuggestions] = useState(initial.suggestions);
   const [view, setView] = useState<ReviewView>(
     initial.metadata.status === '已定稿' ? 'preview' : 'annotated',
@@ -846,6 +827,7 @@ function ReviewScreen({
   const [draftTags, setDraftTags] = useState(initial.metadata.tags);
   const [savingTags, setSavingTags] = useState(false);
   const suggestionListRef = useRef<HTMLDivElement>(null);
+  const editorDirtyRef = useRef(false);
   const suggestionStatusesRef = useRef(
     new Map(initial.suggestions.map((suggestion) => [suggestion.id, suggestion.status])),
   );
@@ -856,6 +838,9 @@ function ReviewScreen({
   const isViewingHistory = Boolean(viewedVersion && !viewedVersion.isCurrent);
   const visibleContent = isViewingHistory ? viewedVersion!.content : content;
   const visibleSuggestions = isViewingHistory ? viewedVersion!.suggestions : suggestions;
+  const visibleWordCount = view === 'annotated' && !isViewingHistory && editingWordCount?.source === content
+    ? editingWordCount.count
+    : countEssayCharacters(visibleContent);
 
   const refreshVersions = useCallback(async () => {
     try {
@@ -913,19 +898,40 @@ function ReviewScreen({
     if (!suggestion) return;
     const currentStatus = suggestionStatusesRef.current.get(id) ?? suggestion.status;
     if (currentStatus === nextStatus) return;
+    let replacement = suggestion.replacement;
+    if (nextStatus === 'accepted') {
+      try {
+        replacement = preserveLineBreaks(suggestion.original, replacement);
+      } catch (error) {
+        notify({ tone: 'error', title: '暂未应用这条建议', detail: getErrorMessage(error) });
+        return;
+      }
+    }
     suggestionStatusesRef.current.set(id, nextStatus);
 
-    setContent((current) => {
-      if (nextStatus === 'accepted') {
-        return replaceOccurrence(current, suggestion.original, suggestion.replacement, suggestion.occurrence);
-      }
-      if (currentStatus === 'accepted') {
-        return replaceOccurrence(current, suggestion.replacement, suggestion.original, suggestion.occurrence);
-      }
-      return current;
-    });
+    let appliedOccurrence = suggestion.appliedOccurrence;
+    if (nextStatus === 'accepted') {
+      const result = applyEdits(content, [
+        { id, target: suggestion.original, replacement, occurrence: suggestion.occurrence },
+      ]);
+      appliedOccurrence = result.applied.find((item) => item.id === id)?.occurrence;
+      setContent(result.text);
+    } else if (currentStatus === 'accepted') {
+      const result = applyEdits(content, [
+        {
+          id,
+          target: suggestion.replacement,
+          replacement: suggestion.original,
+          occurrence: suggestion.appliedOccurrence ?? 0,
+        },
+      ]);
+      appliedOccurrence = undefined;
+      setContent(result.text);
+    }
     setSuggestions((current) =>
-      current.map((item) => (item.id === id ? { ...item, status: nextStatus } : item)),
+      current.map((item) =>
+        item.id === id ? { ...item, replacement, appliedOccurrence, status: nextStatus } : item,
+      ),
     );
     setActiveId(id);
     setExpandedResolved((current) => {
@@ -944,19 +950,59 @@ function ReviewScreen({
       status: statuses.get(suggestion.id) ?? suggestion.status,
     }));
     if (transitions.every(({ status }) => status === 'accepted')) return;
-    transitions.forEach(({ suggestion }) => statuses.set(suggestion.id, 'accepted'));
-    setContent((current) =>
-      transitions.reduce(
-        (next, { suggestion, status }) =>
-          status === 'accepted'
-            ? next
-            : replaceOccurrence(next, suggestion.original, suggestion.replacement, suggestion.occurrence),
-        current,
-      ),
+
+    // One suggestion that reflows the paragraphs must not block the rest.
+    const edits: TextEdit[] = [];
+    const rewritten = new Map<string, string>();
+    let reflowed = 0;
+    transitions.forEach(({ suggestion, status }) => {
+      if (status === 'accepted') return;
+      let replacement: string;
+      try {
+        replacement = preserveLineBreaks(suggestion.original, suggestion.replacement);
+      } catch {
+        reflowed += 1;
+        return;
+      }
+      rewritten.set(suggestion.id, replacement);
+      edits.push({
+        id: suggestion.id,
+        target: suggestion.original,
+        replacement,
+        occurrence: suggestion.occurrence,
+      });
+    });
+
+    const result = applyEdits(content, edits);
+    const landed = new Map(result.applied.map(({ id, occurrence }) => [id, occurrence]));
+    setContent(result.text);
+    setSuggestions(
+      transitions.map(({ suggestion, status }) => {
+        if (status === 'accepted') return suggestion;
+        // Only the edits that actually reached the text may claim to be accepted,
+        // otherwise undo would later look for a replacement that is not there.
+        if (!landed.has(suggestion.id)) return suggestion;
+        statuses.set(suggestion.id, 'accepted');
+        return {
+          ...suggestion,
+          replacement: rewritten.get(suggestion.id) ?? suggestion.replacement,
+          appliedOccurrence: landed.get(suggestion.id),
+          status: 'accepted' as const,
+        };
+      }),
     );
-    setSuggestions((current) => current.map((item) => ({ ...item, status: 'accepted' })));
     setExpandedResolved(new Set());
     setSaved(false);
+    const skipped = edits.length - result.applied.length + reflowed;
+    if (skipped > 0) {
+      notify({
+        tone: 'error',
+        title: `${skipped} 条建议未能应用`,
+        detail: reflowed > 0
+          ? '这些建议改变了原文的段落或换行数量，请逐条查看后手动处理。'
+          : '这些建议与已接受的修改位置重叠，请逐条查看后手动处理。',
+      });
+    }
   };
 
   const ignoreAll = () => {
@@ -968,16 +1014,19 @@ function ReviewScreen({
     }));
     if (transitions.every(({ status }) => status === 'ignored')) return;
     transitions.forEach(({ suggestion }) => statuses.set(suggestion.id, 'ignored'));
-    setContent((current) =>
-      transitions.reduce(
-        (next, { suggestion, status }) =>
-          status === 'accepted'
-            ? replaceOccurrence(next, suggestion.replacement, suggestion.original, suggestion.occurrence)
-            : next,
-        current,
-      ),
+    const edits: TextEdit[] = transitions
+      .filter(({ status }) => status === 'accepted')
+      .map(({ suggestion }) => ({
+        id: suggestion.id,
+        target: suggestion.replacement,
+        replacement: suggestion.original,
+        occurrence: suggestion.appliedOccurrence ?? 0,
+      }));
+    const result = applyEdits(content, edits);
+    setContent(result.text);
+    setSuggestions((current) =>
+      current.map((item) => ({ ...item, appliedOccurrence: undefined, status: 'ignored' })),
     );
-    setSuggestions((current) => current.map((item) => ({ ...item, status: 'ignored' })));
     setExpandedResolved(new Set());
     setSaved(false);
   };
@@ -1288,12 +1337,15 @@ function ReviewScreen({
           <div className={`review-grid mode-${view}`}>
           <div className="paper panel">
             <div className="panel-head">
-              <div>
+              <div className="paper-heading-title">
                 <strong>
                   {isViewingHistory
                     ? `第 ${viewedVersion!.version} 版正文 · 只读`
                     : view === 'annotated' ? '原文标记' : '预览'}
                 </strong>
+                <span className="word-count review-word-count" aria-label="正文字数" title="统计正文字符（含标点），不计空格和换行">
+                  {visibleWordCount} 字
+                </span>
               </div>
               {view === 'preview' ? (
                 <button type="button" className="button secondary preview-print-button" disabled={Boolean(busy)} onClick={() => void printPreview()}>
@@ -1303,16 +1355,24 @@ function ReviewScreen({
             </div>
             {view === 'annotated' ? (
               <div
-                className={`annotated-editor ${isFinal || isViewingHistory ? 'is-locked' : ''}`}
-                contentEditable={!isFinal && !isViewingHistory}
+                key={isViewingHistory ? `version-${viewedVersion!.version}` : content}
+                className={`annotated-editor essay-copy essay-text ${isFinal || isViewingHistory ? 'is-locked' : ''}`}
+                contentEditable={!isFinal && !isViewingHistory ? 'plaintext-only' : false}
                 suppressContentEditableWarning
                 spellCheck={false}
+                onInput={(event) => {
+                  editorDirtyRef.current = true;
+                  setEditingWordCount({ source: content, count: countEssayCharacters(readEditableText(event.currentTarget)) });
+                }}
                 onMouseUp={(event) => captureSelection(event.currentTarget)}
                 onBlur={(event) => {
-                  if (isViewingHistory) return;
+                  if (isViewingHistory || isFinal) return;
                   if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
-                  const next = event.currentTarget.innerText.replace(/\n{3,}/g, '\n\n').trim();
-                  if (next && next !== content) {
+                  if (!editorDirtyRef.current) return;
+                  editorDirtyRef.current = false;
+                  setEditingWordCount(null);
+                  const next = readEditableText(event.currentTarget);
+                  if (next !== content) {
                     setContent(next);
                     setSaved(false);
                   }
@@ -1325,7 +1385,7 @@ function ReviewScreen({
                 <header className="print-essay-heading">
                   <h1>{detail.metadata.title}</h1>
                 </header>
-                {visibleContent.split(/\n\s*\n/).map((paragraph, index) => <p key={`${index}-${paragraph.slice(0, 12)}`}>{paragraph}</p>)}
+                <div className="essay-text">{visibleContent}</div>
               </article>
             )}
           </div>

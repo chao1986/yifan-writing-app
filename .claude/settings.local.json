@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(wc:*)",
+      "Bash(npm run test:frontend:*)",
+      "Bash(npx tsc:*)",
+      "Bash(cargo test:*)",
+      "Bash(npm run build:*)",
+      "Bash(git check-ignore:*)",
+      "Bash(perl:*)"
+    ]
+  }
+}

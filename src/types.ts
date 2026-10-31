@@ -7,7 +7,10 @@ export type ReviewSuggestion = {
   replacement: string;
   reason: string;
   location: string;
+  /** Which copy of `original` this suggestion edits. */
   occurrence?: number;
+  /** Which copy of `replacement` an accepted edit produced, used to undo it. */
+  appliedOccurrence?: number;
   status: SuggestionStatus;
 };
 
