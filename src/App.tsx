@@ -1555,7 +1555,7 @@ function ReviewScreen({
           <div className={`review-grid mode-${view}`}>
           <div className="paper panel">
             <div className="panel-head">
-              <div className="paper-heading-title">
+              <div className={`paper-heading-title ${view === 'annotated' ? 'is-annotated' : ''}`}>
                 <strong className="paper-document-title">
                   <span className="paper-document-name" title={detail.metadata.title}>
                     {isViewingHistory
@@ -1564,9 +1564,11 @@ function ReviewScreen({
                   </span>
                   <UnsavedIndicator visible={!saved && !isViewingHistory} />
                 </strong>
-                <span className="word-count review-word-count" aria-label="正文字数" title="统计正文字符（含标点），不计空格和换行">
-                  {visibleWordCount} 字
-                </span>
+                {view === 'annotated' ? (
+                  <span className="word-count review-word-count" aria-label="正文字数" title="统计正文字符（含标点），不计空格和换行">
+                    {visibleWordCount} 字
+                  </span>
+                ) : null}
               </div>
               {view === 'preview' ? (
                 <button type="button" className="button secondary preview-print-button" disabled={Boolean(busy)} onClick={() => void printPreview()}>

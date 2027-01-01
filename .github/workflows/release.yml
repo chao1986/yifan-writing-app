@@ -50,15 +50,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          if gh release view "$RELEASE_TAG" --json isDraft >/dev/null 2>&1; then
-            if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" != 'true' ]; then
+          # Drafts may have an untagged-* HTML URL and are not reliably found
+          # through /releases/tags/:tag. List drafts with authentication instead.
+          release_rows=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | [.id, .tag_name, .draft] | @tsv')
+          release_id=''
+          while IFS=$'\t' read -r id tag draft; do
+            if [ "$tag" != "$RELEASE_TAG" ]; then
+              continue
+            fi
+            if [ "$draft" != 'true' ]; then
               echo '该版本已经公开发布，请递增版本号后重新发布。' >&2
               exit 1
             fi
-          else
-            gh release create "$RELEASE_TAG" --verify-tag --draft --title "一凡文库 $RELEASE_TAG" --generate-notes
+            if [ -z "$release_id" ]; then
+              release_id="$id"
+            fi
+          done <<< "$release_rows"
+          if [ -z "$release_id" ]; then
+            release_id=$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$RELEASE_TAG" -f target_commitish="$(git rev-parse HEAD)" \
+              -f name="一凡文库 $RELEASE_TAG" -F draft=true -F generate_release_notes=true --jq .id)
           fi
-          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .id)
+          if [[ ! "$release_id" =~ ^[0-9]+$ ]]; then
+            echo '没有取得有效的草稿 Release ID。' >&2
+            exit 1
+          fi
           echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
 
   build:
@@ -124,8 +140,19 @@ jobs:
       - name: Validate the complete update manifest, then publish
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
         shell: bash
         run: |
-          gh release download "$RELEASE_TAG" --pattern latest.json --dir "$RUNNER_TEMP/update-manifest"
+          if [[ ! "$RELEASE_ID" =~ ^[0-9]+$ ]]; then
+            echo '缺少有效的草稿 Release ID。' >&2
+            exit 1
+          fi
+          asset_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq '.[] | select(.name == "latest.json") | .id')
+          if [[ ! "$asset_id" =~ ^[0-9]+$ ]]; then
+            echo '草稿 Release 中缺少唯一的 latest.json。' >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/update-manifest"
+          gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/update-manifest/latest.json"
           node scripts/validate-release.mjs "$RELEASE_TAG" "$RUNNER_TEMP/update-manifest/latest.json"
-          gh release edit "$RELEASE_TAG" --draft=false --latest
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest=true --jq .html_url

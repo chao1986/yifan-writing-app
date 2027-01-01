@@ -33,6 +33,8 @@ git push origin v0.1.22
 
 旧客户端没有更新插件，必须手动安装一次 0.1.22。之后发布 0.1.23 等更高版本，才能通过客户端完成升级。
 
+如果某次发布因工作流错误失败，修复工作流并推送到主分支后，应在 **Actions → Publish desktop update → Run workflow** 中选择修复后的主分支，再填写原标签（例如 `v0.1.22`）发起新运行。旧运行的 “Re-run jobs” 使用原来的工作流提交，无法加载后续修复。已有同版本草稿会按 Release ID 复用，不必删除标签或提前公开草稿。
+
 ## 后续发布
 
 1. 同步修改以下版本号：`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`。Cargo 构建会同步原生锁文件。

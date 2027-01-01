@@ -1165,6 +1165,23 @@ label textarea:focus {
   align-items: baseline;
 }
 
+.paper-heading-title.is-annotated {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(56px, 1fr) minmax(0, auto) minmax(56px, 1fr);
+  gap: 8px;
+}
+
+.paper-heading-title.is-annotated .paper-document-title {
+  grid-column: 2;
+  justify-self: center;
+}
+
+.paper-heading-title.is-annotated .review-word-count {
+  grid-column: 3;
+  justify-self: end;
+}
+
 .paper-document-name {
   min-width: 0;
   overflow: hidden;
