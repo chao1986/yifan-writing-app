@@ -1,0 +1,121 @@
+.app-update-settings .section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.app-update-settings .section-title > span {
+  color: var(--ui-text-secondary);
+  font-size: 14px;
+}
+
+.app-update-automatic {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  cursor: pointer;
+}
+
+.app-update-automatic input {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  margin: 0;
+  accent-color: var(--ui-accent);
+}
+
+.app-update-automatic > span {
+  margin: 0;
+  color: var(--ui-text);
+  font-size: 15px;
+}
+
+.app-update-status,
+.app-update-notice p {
+  margin: 10px 0 14px;
+  color: var(--ui-text-secondary);
+  font-size: 14px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.app-update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.app-update-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0;
+  color: var(--ui-text-secondary);
+  font-size: 13px;
+}
+
+.app-update-progress progress {
+  min-width: 0;
+  height: 8px;
+  flex: 1;
+  accent-color: var(--ui-accent);
+}
+
+.app-update-notes {
+  margin-top: 14px;
+  color: var(--ui-text-secondary);
+  font-size: 14px;
+}
+
+.app-update-notes summary { cursor: pointer; }
+
+.app-update-notes pre {
+  max-height: 180px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  line-height: 1.7;
+}
+
+.app-update-notice {
+  position: fixed;
+  right: 30px;
+  bottom: 30px;
+  z-index: 80;
+  width: 360px;
+  max-width: calc(100vw - 60px);
+  padding: 18px;
+  color: var(--ui-text);
+  border-color: var(--ui-border-strong);
+  background: var(--ui-surface-raised);
+  box-shadow: 0 12px 36px rgb(0 0 0 / 20%);
+}
+
+.app-update-notice-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 16px;
+}
+
+.app-update-notice-heading button {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  color: var(--ui-text-secondary);
+  background: transparent;
+}
+
+.app-update-notice-heading svg { width: 18px; height: 18px; }
+
+@media print {
+  .app-update-notice { display: none !important; }
+}

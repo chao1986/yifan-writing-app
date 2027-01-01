@@ -1,6 +1,7 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  ArrowUp,
   Bot,
   Check,
   CheckCircle2,
@@ -34,15 +35,22 @@ import {
   Sun,
   Tag,
   UserRound,
+  Undo2,
   RotateCcw,
   WandSparkles,
   X,
 } from 'lucide-react';
 
 import './App.css';
+import { AppUpdateNotice, AppUpdateSettings } from './components/AppUpdates';
 import { desktopApi } from './lib/api';
 import { applyEdits, countEssayCharacters, findOccurrence, preserveLineBreaks, readEditableText } from './lib/essayText';
 import type { TextEdit } from './lib/essayText';
+import { applyLocalEdit, undoLocalEdit } from './lib/localEdits';
+import type { LocalEditRound, LocalEditSession } from './lib/localEdits';
+import { indentEditableParagraph, indentTextareaParagraph } from './lib/paragraphIndent';
+import { captureEditorSelection, restoreEditorSelection } from './lib/editorSelection';
+import type { EditorSelection } from './lib/editorSelection';
 import type {
   EssayDetail,
   EssaySummary,
@@ -56,6 +64,7 @@ import type {
 
 type Screen = 'library' | 'new' | 'review' | 'settings' | 'conversations';
 type ReviewView = 'annotated' | 'preview';
+type SuggestionTab = 'local' | 'full';
 type ThemeMode = 'light' | 'dark';
 type Toast = { tone: 'success' | 'error'; title: string; detail?: string };
 
@@ -91,6 +100,36 @@ function countOccurrences(text: string, target: string) {
     cursor = index + target.length;
   }
   return count;
+}
+
+function isParagraphIndentShortcut(event: React.KeyboardEvent<HTMLElement>) {
+  return (event.key === 'Tab' || event.key === ' ')
+    && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey
+    && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229;
+}
+
+function isDraftSaveShortcut(event: KeyboardEvent) {
+  return (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey
+    && event.key.toLowerCase() === 's';
+}
+
+function useSaveShortcut(save: () => void | Promise<void>) {
+  const saveRef = useRef(save);
+  useLayoutEffect(() => { saveRef.current = save; });
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!isDraftSaveShortcut(event)) return;
+      event.preventDefault();
+      if (!event.repeat && !event.isComposing && event.keyCode !== 229) void saveRef.current();
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, []);
+}
+
+function UnsavedIndicator({ visible }: { visible: boolean }) {
+  return visible ? <span className="unsaved-indicator" aria-label="有未保存修改" title="有未保存修改">*</span> : null;
 }
 
 function uniqueTags(tags: string[]) {
@@ -278,6 +317,10 @@ function CommonTagsEditor({
   );
 }
 
+function isLocalSuggestion(suggestion: ReviewSuggestion) {
+  return suggestion.id.startsWith('local-') || suggestion.kind === '局部修改';
+}
+
 function findMatches(content: string, suggestions: ReviewSuggestion[]) {
   const candidates = suggestions
     .filter((suggestion) => suggestion.status !== 'accepted')
@@ -301,17 +344,19 @@ function findMatches(content: string, suggestions: ReviewSuggestion[]) {
 const AnnotatedArticle = memo(function AnnotatedArticle({
   content,
   suggestions,
+  showAnnotations,
   activeId,
   onSelect,
 }: {
   content: string;
   suggestions: ReviewSuggestion[];
+  showAnnotations: boolean;
   activeId: string;
   onSelect: (id: string) => void;
 }) {
   const nodes: React.ReactNode[] = [];
   let cursor = 0;
-  findMatches(content, suggestions).forEach(({ suggestion, index }) => {
+  (showAnnotations ? findMatches(content, suggestions) : []).forEach(({ suggestion, index }) => {
     nodes.push(content.slice(cursor, index));
     nodes.push(
       <button
@@ -656,19 +701,24 @@ function NewEssayScreen({
   const [reviewPrompt, setReviewPrompt] = useState('');
   const [content, setContent] = useState('');
   const [busy, setBusy] = useState<'save' | 'review' | null>(null);
+  const draft = { title, tags, requirements, reviewPrompt, content };
+  const [savedDraft, setSavedDraft] = useState(() => JSON.stringify(draft));
+  const hasUnsavedChanges = JSON.stringify(draft) !== savedDraft;
 
   const save = async () => {
+    if (busy) return;
+    if (!title.trim() || !content.trim()) {
+      notify({ tone: 'error', title: '请先填写作文题目和正文' });
+      return;
+    }
     setBusy('save');
     try {
       const detail = await desktopApi.saveNewDraft({
         essayId,
-        title,
-        tags,
-        requirements,
-        reviewPrompt,
-        content,
+        ...draft,
       });
       setEssayId(detail.metadata.id);
+      setSavedDraft(JSON.stringify(draft));
       notify({ tone: 'success', title: '草稿已保存到本地' });
       onSaved();
     } catch (error) {
@@ -677,6 +727,8 @@ function NewEssayScreen({
       setBusy(null);
     }
   };
+
+  useSaveShortcut(save);
 
   const review = async () => {
     if (!canReview) {
@@ -688,13 +740,10 @@ function NewEssayScreen({
     try {
       const saved = await desktopApi.saveNewDraft({
         essayId,
-        title,
-        tags,
-        requirements,
-        reviewPrompt,
-        content,
+        ...draft,
       });
       setEssayId(saved.metadata.id);
+      setSavedDraft(JSON.stringify(draft));
       const reviewed = await desktopApi.reviewEssay({
         essayId: saved.metadata.id,
         title,
@@ -713,7 +762,7 @@ function NewEssayScreen({
     <section className="page compose-page">
       <header className="page-heading compact">
         <div>
-          <h1>新建作文</h1>
+          <h1>新建作文<UnsavedIndicator visible={hasUnsavedChanges} /></h1>
           <p>输入题目、作文要求和这篇的批改提示词。草稿将保存为 Markdown 文件。</p>
         </div>
         <div className="word-count">{countEssayCharacters(content)} 字</div>
@@ -761,14 +810,24 @@ function NewEssayScreen({
           </div>
           <textarea
             className="essay-editor"
+            aria-label="作文正文"
+            aria-keyshortcuts="Control+s Meta+s"
             value={content}
             onChange={(event) => setContent(event.target.value)}
+            onKeyDown={(event) => {
+              if (!isParagraphIndentShortcut(event)) return;
+              const next = indentTextareaParagraph(event.currentTarget, event.key);
+              if (next === null) return;
+              event.preventDefault();
+              setContent(next);
+            }}
             placeholder="在这里输入作文正文……"
           />
           <div className="editor-actions">
             <button
               type="button"
               className="button secondary"
+              title="保存草稿（Ctrl+S / ⌘S）"
               disabled={Boolean(busy) || !title.trim() || !content.trim()}
               onClick={save}
             >
@@ -809,7 +868,11 @@ function ReviewScreen({
   const [detail, setDetail] = useState(initial);
   const [content, setContent] = useState(initial.content);
   const [editingWordCount, setEditingWordCount] = useState<{ source: string; count: number } | null>(null);
-  const [suggestions, setSuggestions] = useState(initial.suggestions);
+  const [suggestions, setSuggestions] = useState(() => initial.suggestions.filter((item) => !isLocalSuggestion(item)));
+  const [localSessions, setLocalSessions] = useState<LocalEditSession[]>([]);
+  const [activeLocalSessionId, setActiveLocalSessionId] = useState('');
+  const [localSelectionExpanded, setLocalSelectionExpanded] = useState(true);
+  const [suggestionTab, setSuggestionTab] = useState<SuggestionTab>('full');
   const [view, setView] = useState<ReviewView>(
     initial.metadata.status === '已定稿' ? 'preview' : 'annotated',
   );
@@ -817,16 +880,24 @@ function ReviewScreen({
   const [saved, setSaved] = useState(true);
   const [versions, setVersions] = useState<EssayVersionSummary[]>([]);
   const [viewedVersion, setViewedVersion] = useState<EssayVersionDetail | null>(null);
-  const [selectedText, setSelectedText] = useState('');
-  const [selectedOccurrence, setSelectedOccurrence] = useState(0);
   const [localInstruction, setLocalInstruction] = useState('');
-  const [newSuggestionId, setNewSuggestionId] = useState('');
-  const [expandedResolved, setExpandedResolved] = useState<Set<string>>(() => new Set());
+  const [fullSuggestionExpansion, setFullSuggestionExpansion] = useState<Map<string, boolean>>(() => new Map());
+  const [hiddenFullSuggestions, setHiddenFullSuggestions] = useState<Set<string>>(() => new Set(
+    initial.suggestions.filter((item) => !isLocalSuggestion(item) && item.status !== 'pending')
+      .map((item) => `${initial.metadata.currentVersion}:${item.id}`),
+  ));
   const [versionsCollapsed, setVersionsCollapsed] = useState(false);
   const [editingTags, setEditingTags] = useState(false);
   const [draftTags, setDraftTags] = useState(initial.metadata.tags);
   const [savingTags, setSavingTags] = useState(false);
-  const suggestionListRef = useRef<HTMLDivElement>(null);
+  const localConversationRef = useRef<HTMLDivElement>(null);
+  const localSequenceRef = useRef(0);
+  const localInstructionRef = useRef<HTMLTextAreaElement>(null);
+  const localInstructionComposingRef = useRef(false);
+  const localRequestPendingRef = useRef(false);
+  const editorRef = useRef<HTMLDivElement>(null);
+  const pendingEditorSelectionRef = useRef<EditorSelection | null>(null);
+  const editorInputRevisionRef = useRef(0);
   const editorDirtyRef = useRef(false);
   const suggestionStatusesRef = useRef(
     new Map(initial.suggestions.map((suggestion) => [suggestion.id, suggestion.status])),
@@ -838,9 +909,32 @@ function ReviewScreen({
   const isViewingHistory = Boolean(viewedVersion && !viewedVersion.isCurrent);
   const visibleContent = isViewingHistory ? viewedVersion!.content : content;
   const visibleSuggestions = isViewingHistory ? viewedVersion!.suggestions : suggestions;
+  const visibleVersion = isViewingHistory ? viewedVersion!.version : detail.metadata.currentVersion;
+  const fullSuggestions = useMemo(
+    () => visibleSuggestions.filter((suggestion) => !isLocalSuggestion(suggestion)
+      && !hiddenFullSuggestions.has(`${visibleVersion}:${suggestion.id}`)),
+    [visibleSuggestions, visibleVersion, hiddenFullSuggestions],
+  );
+  const hasCompletedFullSuggestions = visibleSuggestions.some((suggestion) => !isLocalSuggestion(suggestion)
+    && suggestion.status !== 'pending');
+  const activeLocalSession = localSessions.find((session) => session.id === activeLocalSessionId);
+  const selectedText = activeLocalSession?.text ?? '';
+  const localSessionIsCurrent = Boolean(activeLocalSession
+    && activeLocalSession.version === detail.metadata.currentVersion && activeLocalSession.document === content);
+  const localRoundCount = localSessions.reduce((total, session) => total + session.rounds.length, 0);
   const visibleWordCount = view === 'annotated' && !isViewingHistory && editingWordCount?.source === content
     ? editingWordCount.count
     : countEssayCharacters(visibleContent);
+
+  useLayoutEffect(() => {
+    const bookmark = pendingEditorSelectionRef.current;
+    if (!bookmark) return;
+    pendingEditorSelectionRef.current = null;
+    const editor = editorRef.current;
+    if (!editor || isFinal || isViewingHistory) return;
+    if (document.activeElement !== editor && document.activeElement !== document.body) return;
+    restoreEditorSelection(editor, bookmark);
+  });
 
   const refreshVersions = useCallback(async () => {
     try {
@@ -877,23 +971,81 @@ function ReviewScreen({
   };
 
   useEffect(() => {
-    if (!newSuggestionId) return;
-    suggestionListRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-    const timer = window.setTimeout(() => setNewSuggestionId(''), 1600);
-    return () => window.clearTimeout(timer);
-  }, [newSuggestionId]);
+    if (suggestionTab !== 'local' || view !== 'annotated') return;
+    const list = localConversationRef.current;
+    list?.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
+  }, [localSessions, suggestionTab, view, isViewingHistory]);
 
-  const counts = useMemo(
-    () => ({
-      accepted: visibleSuggestions.filter((item) => item.status === 'accepted').length,
-      ignored: visibleSuggestions.filter((item) => item.status === 'ignored').length,
-      pending: visibleSuggestions.filter((item) => item.status === 'pending').length,
-    }),
-    [visibleSuggestions],
-  );
+  useEffect(() => {
+    const input = localInstructionRef.current;
+    if (!input) return;
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
+  }, [localInstruction, suggestionTab, view, isViewingHistory]);
+
+  const selectSuggestion = useCallback((id: string) => {
+    const suggestion = visibleSuggestions.find((item) => item.id === id);
+    if (!suggestion) return;
+    if ((isLocalSuggestion(suggestion) ? 'local' : 'full') !== suggestionTab) return;
+    setActiveId(id);
+  }, [visibleSuggestions, suggestionTab]);
+
+  const collapseFullSuggestions = (ids: string[]) => {
+    setFullSuggestionExpansion((current) => {
+      const next = new Map(current);
+      ids.forEach((id) => next.set(`${detail.metadata.currentVersion}:${id}`, false));
+      return next;
+    });
+  };
+
+  const hideSavedFullSuggestions = (items: ReviewSuggestion[], version: number) => {
+    setHiddenFullSuggestions((current) => new Set([
+      ...current,
+      ...items.filter((item) => !isLocalSuggestion(item) && item.status !== 'pending')
+        .map((item) => `${version}:${item.id}`),
+    ]));
+  };
+
+  const clearLocalEdit = () => {
+    setActiveLocalSessionId('');
+    setLocalSelectionExpanded(true);
+    setLocalInstruction('');
+  };
+
+  const readCurrentDraft = () => {
+    if (isViewingHistory || isFinal || !editorDirtyRef.current || !editorRef.current) return content;
+    const next = readEditableText(editorRef.current);
+    editorDirtyRef.current = false;
+    setEditingWordCount(null);
+    if (next !== content) {
+      setContent(next);
+      setSaved(false);
+    }
+    return next;
+  };
+
+  const applyLocalReply = (session: LocalEditSession, round: LocalEditRound) => {
+    if (isFinal || isViewingHistory || busy) return;
+    const undoing = session.appliedRoundId === round.id;
+    try {
+      if (session.version !== detail.metadata.currentVersion) {
+        throw new Error('这条回复对应其他作文版本，请在当前版本重新选择文字。');
+      }
+      const currentContent = readCurrentDraft();
+      const result = undoing ? undoLocalEdit(currentContent, session) : applyLocalEdit(currentContent, session, round);
+      setContent(result.text);
+      setLocalSessions((current) => current.map((item) => item.id === session.id ? result.session : item));
+      setActiveLocalSessionId(session.id);
+      setLocalSelectionExpanded(false);
+      setSaved(false);
+      notify({ tone: 'success', title: undoing ? '已撤销本次替换' : '已替换选中原文' });
+    } catch (error) {
+      notify({ tone: 'error', title: undoing ? '暂未撤销替换' : '暂未替换原文', detail: getErrorMessage(error) });
+    }
+  };
 
   const updateSuggestion = (id: string, nextStatus: 'accepted' | 'ignored') => {
-    if (isFinal) return;
+    if (busy || isFinal || isViewingHistory) return;
     const suggestion = suggestions.find((item) => item.id === id);
     if (!suggestion) return;
     const currentStatus = suggestionStatusesRef.current.get(id) ?? suggestion.status;
@@ -909,15 +1061,16 @@ function ReviewScreen({
     }
     suggestionStatusesRef.current.set(id, nextStatus);
 
+    const currentContent = readCurrentDraft();
     let appliedOccurrence = suggestion.appliedOccurrence;
     if (nextStatus === 'accepted') {
-      const result = applyEdits(content, [
+      const result = applyEdits(currentContent, [
         { id, target: suggestion.original, replacement, occurrence: suggestion.occurrence },
       ]);
       appliedOccurrence = result.applied.find((item) => item.id === id)?.occurrence;
       setContent(result.text);
     } else if (currentStatus === 'accepted') {
-      const result = applyEdits(content, [
+      const result = applyEdits(currentContent, [
         {
           id,
           target: suggestion.replacement,
@@ -934,29 +1087,29 @@ function ReviewScreen({
       ),
     );
     setActiveId(id);
-    setExpandedResolved((current) => {
-      const next = new Set(current);
-      next.delete(id);
-      return next;
-    });
+    if (!isLocalSuggestion(suggestion)) collapseFullSuggestions([id]);
     setSaved(false);
   };
 
   const acceptAll = () => {
-    if (isFinal) return;
+    if (isFinal || isViewingHistory) return;
+    const targetIds = new Set(fullSuggestions.map((suggestion) => suggestion.id));
     const statuses = suggestionStatusesRef.current;
     const transitions = suggestions.map((suggestion) => ({
       suggestion,
       status: statuses.get(suggestion.id) ?? suggestion.status,
     }));
-    if (transitions.every(({ status }) => status === 'accepted')) return;
+    collapseFullSuggestions(transitions
+      .filter(({ suggestion, status }) => targetIds.has(suggestion.id) && status === 'accepted')
+      .map(({ suggestion }) => suggestion.id));
+    if (transitions.filter(({ suggestion }) => targetIds.has(suggestion.id)).every(({ status }) => status === 'accepted')) return;
 
     // One suggestion that reflows the paragraphs must not block the rest.
     const edits: TextEdit[] = [];
     const rewritten = new Map<string, string>();
     let reflowed = 0;
     transitions.forEach(({ suggestion, status }) => {
-      if (status === 'accepted') return;
+      if (!targetIds.has(suggestion.id) || status === 'accepted') return;
       let replacement: string;
       try {
         replacement = preserveLineBreaks(suggestion.original, suggestion.replacement);
@@ -973,12 +1126,12 @@ function ReviewScreen({
       });
     });
 
-    const result = applyEdits(content, edits);
+    const result = applyEdits(readCurrentDraft(), edits);
     const landed = new Map(result.applied.map(({ id, occurrence }) => [id, occurrence]));
     setContent(result.text);
     setSuggestions(
       transitions.map(({ suggestion, status }) => {
-        if (status === 'accepted') return suggestion;
+        if (!targetIds.has(suggestion.id) || status === 'accepted') return suggestion;
         // Only the edits that actually reached the text may claim to be accepted,
         // otherwise undo would later look for a replacement that is not there.
         if (!landed.has(suggestion.id)) return suggestion;
@@ -991,7 +1144,7 @@ function ReviewScreen({
         };
       }),
     );
-    setExpandedResolved(new Set());
+    collapseFullSuggestions(result.applied.map(({ id }) => id));
     setSaved(false);
     const skipped = edits.length - result.applied.length + reflowed;
     if (skipped > 0) {
@@ -1006,12 +1159,14 @@ function ReviewScreen({
   };
 
   const ignoreAll = () => {
-    if (isFinal) return;
+    if (isFinal || isViewingHistory) return;
+    const targetIds = new Set(fullSuggestions.map((suggestion) => suggestion.id));
     const statuses = suggestionStatusesRef.current;
-    const transitions = suggestions.map((suggestion) => ({
+    const transitions = suggestions.filter((suggestion) => targetIds.has(suggestion.id)).map((suggestion) => ({
       suggestion,
       status: statuses.get(suggestion.id) ?? suggestion.status,
     }));
+    collapseFullSuggestions(transitions.map(({ suggestion }) => suggestion.id));
     if (transitions.every(({ status }) => status === 'ignored')) return;
     transitions.forEach(({ suggestion }) => statuses.set(suggestion.id, 'ignored'));
     const edits: TextEdit[] = transitions
@@ -1022,26 +1177,28 @@ function ReviewScreen({
         replacement: suggestion.original,
         occurrence: suggestion.appliedOccurrence ?? 0,
       }));
-    const result = applyEdits(content, edits);
+    const result = applyEdits(readCurrentDraft(), edits);
     setContent(result.text);
     setSuggestions((current) =>
-      current.map((item) => ({ ...item, appliedOccurrence: undefined, status: 'ignored' })),
+      current.map((item) => !targetIds.has(item.id) ? item : { ...item, appliedOccurrence: undefined, status: 'ignored' }),
     );
-    setExpandedResolved(new Set());
     setSaved(false);
   };
 
   const toggleResolvedSuggestion = (id: string) => {
-    setExpandedResolved((current) => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+    const suggestion = visibleSuggestions.find((item) => item.id === id);
+    if (!suggestion) return;
+    setFullSuggestionExpansion((current) => {
+      const next = new Map(current);
+      const key = `${visibleVersion}:${id}`;
+      const expanded = current.get(key) ?? suggestion.status === 'pending';
+      next.set(key, !expanded);
       return next;
     });
   };
 
   const captureSelection = (container: HTMLElement) => {
-    if (isFinal || isViewingHistory) return;
+    if (isFinal || isViewingHistory || busy === 'local') return;
     const selection = window.getSelection();
     if (!selection?.rangeCount) return;
     const range = selection.getRangeAt(0);
@@ -1052,39 +1209,80 @@ function ReviewScreen({
     prefixRange.selectNodeContents(container);
     prefixRange.setEnd(range.startContainer, range.startOffset);
     const occurrence = countOccurrences(prefixRange.toString(), next);
-    setSelectedText(next);
-    setSelectedOccurrence(occurrence);
+    const existing = localSessions.find((session) => session.version === detail.metadata.currentVersion
+      && session.text === next && session.occurrence === occurrence && session.document === content);
+    if (existing) {
+      if (existing.id !== activeLocalSessionId) setLocalSelectionExpanded(true);
+      setActiveLocalSessionId(existing.id);
+      return;
+    }
+    const offset = findOccurrence(content, next, occurrence);
+    if (offset < 0) return;
+    const id = `selection-${++localSequenceRef.current}`;
+    setLocalSessions((current) => [...current.filter((session) => session.rounds.length > 0), {
+      id,
+      version: detail.metadata.currentVersion,
+      original: next,
+      text: next,
+      offset,
+      occurrence,
+      document: content,
+      draftText: next,
+      rounds: [],
+    }]);
+    setActiveLocalSessionId(id);
+    setLocalSelectionExpanded(true);
   };
 
   const requestLocalEdit = async () => {
-    if (!selectedText || !localInstruction.trim() || isFinal || isViewingHistory) return;
+    if (!activeLocalSession || !localInstruction.trim() || isFinal || isViewingHistory || busy || localRequestPendingRef.current) return;
+    if (!localSessionIsCurrent) {
+      notify({ tone: 'error', title: '请重新选择需要修改的文字', detail: '正文已发生变化，重新选择后可以继续修改。' });
+      return;
+    }
+    const session = activeLocalSession;
+    const instruction = localInstruction.trim();
+    const roundId = `round-${++localSequenceRef.current}`;
+    localRequestPendingRef.current = true;
+    setLocalSessions((current) => current.map((item) => item.id === session.id
+      ? { ...item, rounds: [...item.rounds, { id: roundId, instruction, status: 'pending' }] } : item));
+    setLocalSelectionExpanded(false);
+    setLocalInstruction('');
     setBusy('local');
     try {
       const suggestion = await desktopApi.requestLocalEdit({
         essayId: detail.metadata.id,
         version: detail.metadata.currentVersion,
         content,
-        selectedText,
-        occurrence: selectedOccurrence,
-        instruction: localInstruction,
+        selectedText: session.text,
+        occurrence: session.occurrence,
+        instruction,
+        draftText: session.draftText,
+        conversation: session.rounds.filter((round) => round.status === 'complete' && round.suggestion)
+          .map((round) => ({ instruction: round.instruction, replacement: round.suggestion!.replacement })),
       });
-      suggestionStatusesRef.current.set(suggestion.id, suggestion.status);
-      setSuggestions((current) => [suggestion, ...current]);
-      setActiveId(suggestion.id);
-      setNewSuggestionId(suggestion.id);
-      setLocalInstruction('');
-      setSelectedText('');
-      setSelectedOccurrence(0);
-      setSaved(false);
-      notify({ tone: 'success', title: '局部修改方案已生成', detail: '接受或忽略后保存草稿，不会增加版本号。' });
+      setLocalSessions((current) => current.map((item) => item.id === session.id ? {
+        ...item,
+        draftText: suggestion.replacement,
+        baseRoundId: roundId,
+        rounds: item.rounds.map((round) => round.id === roundId
+          ? { ...round, status: 'complete', suggestion } : round),
+      } : item));
     } catch (error) {
-      notify({ tone: 'error', title: '局部修改失败', detail: getErrorMessage(error) });
+      const message = getErrorMessage(error);
+      setLocalSessions((current) => current.map((item) => item.id === session.id ? {
+        ...item,
+        rounds: item.rounds.map((round) => round.id === roundId ? { ...round, status: 'error', error: message } : round),
+      } : item));
+      setLocalInstruction(instruction);
     } finally {
+      localRequestPendingRef.current = false;
       setBusy(null);
     }
   };
 
   const openVersion = async (version: EssayVersionSummary) => {
+    readCurrentDraft();
     if (version.isCurrent) {
       setViewedVersion(null);
       return;
@@ -1092,6 +1290,7 @@ function ReviewScreen({
     setBusy('version');
     try {
       const loaded = await desktopApi.loadEssayVersion(detail.metadata.id, version.version);
+      hideSavedFullSuggestions(loaded.suggestions, loaded.version);
       setViewedVersion(loaded);
       setActiveId(loaded.suggestions[0]?.id ?? '');
       setView('annotated');
@@ -1102,17 +1301,29 @@ function ReviewScreen({
     }
   };
 
-  const persist = async () => {
+  const persist = async (preserveSelection = false) => {
+    if (busy || isFinal || isViewingHistory) return;
+    const rememberSelection = () => {
+      const editor = editorRef.current;
+      if (preserveSelection && editor && document.activeElement === editor) {
+        pendingEditorSelectionRef.current = captureEditorSelection(editor);
+      }
+    };
+    rememberSelection();
+    const revision = editorInputRevisionRef.current;
     setBusy('save');
     try {
       const savedDetail = await desktopApi.saveRevision({
         essayId: detail.metadata.id,
         version: detail.metadata.currentVersion,
-        content,
+        content: readCurrentDraft(),
         suggestions,
       });
+      rememberSelection();
+      readCurrentDraft();
       setDetail(savedDetail);
-      setSaved(true);
+      hideSavedFullSuggestions(savedDetail.suggestions, savedDetail.metadata.currentVersion);
+      setSaved(editorInputRevisionRef.current === revision);
       await refreshVersions();
       notify({ tone: 'success', title: `第 ${savedDetail.metadata.currentVersion} 版草稿已保存` });
     } catch (error) {
@@ -1122,6 +1333,8 @@ function ReviewScreen({
     }
   };
 
+  useSaveShortcut(() => persist(true));
+
   const saveAsNewVersion = async () => {
     if (isFinal || isViewingHistory) return;
     setBusy('new-version');
@@ -1129,7 +1342,7 @@ function ReviewScreen({
       const next = await desktopApi.saveAsNewVersion({
         essayId: detail.metadata.id,
         version: detail.metadata.currentVersion,
-        content,
+        content: readCurrentDraft(),
         suggestions,
       });
       setDetail(next);
@@ -1137,6 +1350,7 @@ function ReviewScreen({
       setSuggestions(next.suggestions);
       setActiveId('');
       setViewedVersion(null);
+      clearLocalEdit();
       setSaved(true);
       await refreshVersions();
       notify({ tone: 'success', title: `已保存为第 ${next.metadata.currentVersion} 版` });
@@ -1161,6 +1375,7 @@ function ReviewScreen({
       setSuggestions(restored.suggestions);
       setActiveId('');
       setViewedVersion(null);
+      clearLocalEdit();
       setSaved(true);
       await refreshVersions();
       notify({ tone: 'success', title: `已从第 ${viewedVersion.version} 版恢复为第 ${restored.metadata.currentVersion} 版`, detail: '原有版本没有被覆盖。' });
@@ -1184,8 +1399,10 @@ function ReviewScreen({
       setContent(reviewed.content);
       setSuggestions(reviewed.suggestions);
       setActiveId(reviewed.suggestions[0]?.id ?? '');
+      setSuggestionTab('full');
       setViewedVersion(null);
-      setSaved(false);
+      clearLocalEdit();
+      setSaved(true);
       setView('annotated');
       await refreshVersions();
       notify({ tone: 'success', title: `第 ${reviewed.metadata.currentVersion} 版批改完成` });
@@ -1202,12 +1419,13 @@ function ReviewScreen({
       const finalDetail = await desktopApi.finalizeEssay({
         essayId: detail.metadata.id,
         version: detail.metadata.currentVersion,
-        content,
+        content: readCurrentDraft(),
         suggestions,
       });
       setDetail(finalDetail);
       setSaved(true);
       setViewedVersion(null);
+      clearLocalEdit();
       setView('preview');
       await refreshVersions();
       notify({ tone: 'success', title: '作文已定稿并保存为 final.md' });
@@ -1238,10 +1456,10 @@ function ReviewScreen({
         </button>
         <div className="mode-row">
           <div className="mode-switch">
-            <button type="button" className={view === 'annotated' ? 'is-active' : ''} onClick={() => setView('annotated')}>
+            <button type="button" className={view === 'annotated' ? 'is-active' : ''} onClick={() => { readCurrentDraft(); setView('annotated'); }}>
               <ListChecks /> 原文标记
             </button>
-            <button type="button" className={view === 'preview' ? 'is-active' : ''} onClick={() => setView('preview')}>
+            <button type="button" className={view === 'preview' ? 'is-active' : ''} onClick={() => { readCurrentDraft(); setView('preview'); }}>
               <Sparkles /> 修改预览
             </button>
           </div>
@@ -1338,10 +1556,13 @@ function ReviewScreen({
           <div className="paper panel">
             <div className="panel-head">
               <div className="paper-heading-title">
-                <strong>
-                  {isViewingHistory
-                    ? `第 ${viewedVersion!.version} 版正文 · 只读`
-                    : view === 'annotated' ? '原文标记' : '预览'}
+                <strong className="paper-document-title">
+                  <span className="paper-document-name" title={detail.metadata.title}>
+                    {isViewingHistory
+                      ? `${detail.metadata.title} · 第 ${viewedVersion!.version} 版 · 只读`
+                      : view === 'annotated' ? detail.metadata.title : '预览'}
+                  </span>
+                  <UnsavedIndicator visible={!saved && !isViewingHistory} />
                 </strong>
                 <span className="word-count review-word-count" aria-label="正文字数" title="统计正文字符（含标点），不计空格和换行">
                   {visibleWordCount} 字
@@ -1356,15 +1577,25 @@ function ReviewScreen({
             {view === 'annotated' ? (
               <div
                 key={isViewingHistory ? `version-${viewedVersion!.version}` : content}
+                ref={editorRef}
                 className={`annotated-editor essay-copy essay-text ${isFinal || isViewingHistory ? 'is-locked' : ''}`}
                 contentEditable={!isFinal && !isViewingHistory ? 'plaintext-only' : false}
+                aria-keyshortcuts="Control+s Meta+s"
                 suppressContentEditableWarning
                 spellCheck={false}
                 onInput={(event) => {
+                  editorInputRevisionRef.current += 1;
                   editorDirtyRef.current = true;
+                  setSaved(false);
                   setEditingWordCount({ source: content, count: countEssayCharacters(readEditableText(event.currentTarget)) });
                 }}
                 onMouseUp={(event) => captureSelection(event.currentTarget)}
+                onKeyDown={(event) => {
+                  if (isFinal || isViewingHistory || event.target !== event.currentTarget
+                    || !isParagraphIndentShortcut(event)) return;
+                  if (indentEditableParagraph(event.currentTarget, event.key)) event.preventDefault();
+                }}
+                onKeyUp={(event) => captureSelection(event.currentTarget)}
                 onBlur={(event) => {
                   if (isViewingHistory || isFinal) return;
                   if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
@@ -1378,7 +1609,13 @@ function ReviewScreen({
                   }
                 }}
               >
-                <AnnotatedArticle content={visibleContent} suggestions={visibleSuggestions} activeId={activeId} onSelect={setActiveId} />
+                <AnnotatedArticle
+                  content={visibleContent}
+                  suggestions={fullSuggestions}
+                  showAnnotations={suggestionTab === 'full'}
+                  activeId={activeId}
+                  onSelect={selectSuggestion}
+                />
               </div>
             ) : (
               <article className="essay-copy preview-copy">
@@ -1392,43 +1629,183 @@ function ReviewScreen({
 
           {view === 'annotated' ? (
             <aside className="suggestions panel">
-              <div className="suggestion-heading">
-                <div><strong>{isViewingHistory ? `第 ${viewedVersion!.version} 版修改建议` : '逐条处理修改建议'}</strong></div>
-                <b>{counts.pending}</b>
+              <div
+                className="suggestion-tabs"
+                role="tablist"
+                aria-label="修改建议"
+                onKeyDown={(event) => {
+                  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                  event.preventDefault();
+                  const nextTab = event.key === 'Home' ? 'full'
+                    : event.key === 'End' ? 'local'
+                      : suggestionTab === 'local' ? 'full' : 'local';
+                  readCurrentDraft();
+                  setSuggestionTab(nextTab);
+                  event.currentTarget.querySelector<HTMLButtonElement>(`#suggestion-tab-${nextTab}`)?.focus();
+                }}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  id="suggestion-tab-full"
+                  aria-selected={suggestionTab === 'full'}
+                  tabIndex={suggestionTab === 'full' ? 0 : -1}
+                  aria-controls="suggestion-panel-full"
+                  className={suggestionTab === 'full' ? 'is-active' : ''}
+                  onClick={() => { readCurrentDraft(); setSuggestionTab('full'); }}
+                >
+                  <ListChecks /> 全文建议 <b>{fullSuggestions.length}</b>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="suggestion-tab-local"
+                  aria-selected={suggestionTab === 'local'}
+                  tabIndex={suggestionTab === 'local' ? 0 : -1}
+                  aria-controls="suggestion-panel-local"
+                  className={suggestionTab === 'local' ? 'is-active' : ''}
+                  onClick={() => { readCurrentDraft(); setSuggestionTab('local'); }}
+                >
+                  <MessageSquareText /> 局部修改 <b>{localRoundCount}</b>
+                </button>
               </div>
-              {!isViewingHistory && !isFinal ? (
-                <div className="local-edit-box">
-                  <div className="local-edit-title"><MessageSquareText /><strong>局部 AI 修改</strong></div>
-                  <div className="local-edit-controls">
-                    <div
-                      className={`selected-quote ${selectedText ? 'has-selection' : ''}`}
-                      title={selectedText || '先在左侧正文中选中一句或一段文字'}
-                    >
-                      {selectedText || '先在左侧正文中选中一句或一段文字'}
-                    </div>
+              <div
+                className="suggestion-tab-panel"
+                role="tabpanel"
+                id={`suggestion-panel-${suggestionTab}`}
+                aria-labelledby={`suggestion-tab-${suggestionTab}`}
+              >
+              {suggestionTab === 'local' ? isViewingHistory || isFinal ? (
+                <div className="suggestion-empty">
+                  <MessageSquareText />
+                  <strong>{isViewingHistory ? '历史版本只读' : '作文已定稿'}</strong>
+                  <span>{isViewingHistory ? '返回当前版本后可继续局部修改。' : '局部聊天仅保留在本次打开的页面中。'}</span>
+                </div>
+              ) : (
+                <>
+                  <div className="local-chat-selection">
                     <button
                       type="button"
-                      className="button local-edit-submit"
-                      disabled={!selectedText || !localInstruction.trim() || Boolean(busy)}
-                      onClick={() => void requestLocalEdit()}
+                      className="local-selection-toggle"
+                      disabled={!selectedText}
+                      onClick={() => setLocalSelectionExpanded((current) => !current)}
+                      aria-expanded={Boolean(selectedText) && localSelectionExpanded}
                     >
-                      {busy === 'local' ? <LoaderCircle className="spin" /> : <Sparkles />}
-                      {busy === 'local' ? '生成中' : '生成修改'}
+                      <span>{selectedText ? `当前选区 · ${countEssayCharacters(selectedText)} 字` : '先在左侧正文中选择一句或一段'}</span>
+                      {selectedText ? localSelectionExpanded ? <ChevronUp /> : <ChevronDown /> : null}
                     </button>
+                    {selectedText && localSelectionExpanded ? (
+                      <div className="selected-quote has-selection" aria-label="选中原文">{selectedText}</div>
+                    ) : null}
+                    {activeLocalSession && !localSessionIsCurrent ? (
+                      <p className="local-target-warning">正文已变化，请重新选择需要修改的文字。</p>
+                    ) : null}
                   </div>
-                  <textarea
-                    value={localInstruction}
-                    onChange={(event) => setLocalInstruction(event.target.value)}
-                    placeholder="例如：这一段描写不够细致，增加动作和环境描写，不改变原意"
-                  />
+                  <div className="local-edit-chat" ref={localConversationRef} aria-label="本次局部修改结果">
+                    {localRoundCount ? localSessions.filter((session) => session.rounds.length).map((session) => {
+                      const canApply = session.version === detail.metadata.currentVersion && session.document === content;
+                      return (
+                        <section key={session.id} className="local-chat-session" aria-label="选区修改结果">
+                          <div className="local-chat-scope" title={session.original}>
+                            <span>选区</span><span>{session.original}</span>
+                          </div>
+                          {session.rounds.map((round) => (
+                            <article key={round.id} className={`local-result-card ${session.baseRoundId === round.id && session.id === activeLocalSessionId ? 'is-base' : ''}`} aria-label="局部修改结果">
+                              <div className="local-result-heading">
+                                <h3>{round.instruction}</h3>
+                                {round.status === 'complete' && round.suggestion ? (
+                                  <button
+                                    type="button"
+                                    className={`local-result-apply ${session.appliedRoundId === round.id ? 'is-applied' : ''}`}
+                                    disabled={Boolean(busy) || !canApply
+                                      || (session.appliedRoundId === round.id && !session.undoStack?.length)}
+                                    aria-label={session.appliedRoundId === round.id ? '撤销本次替换' : '替换原文'}
+                                    title={!canApply
+                                      ? session.appliedRoundId === round.id ? '正文已变化，暂不能撤销，以免覆盖后续修改' : '正文或版本已变化，请重新选择文字后修改'
+                                      : session.appliedRoundId === round.id ? '已替换，点击撤销本次替换' : '替换原文'}
+                                    onClick={() => applyLocalReply(session, round)}
+                                  >
+                                    {session.appliedRoundId === round.id ? <Undo2 /> : <Check />}
+                                  </button>
+                                ) : round.status === 'pending' ? <LoaderCircle className="local-result-loading spin" /> : null}
+                              </div>
+                              <div className="local-result-body">
+                                {round.status === 'pending' ? (
+                                  <p className="local-reply-pending" role="status">正在改写…</p>
+                                ) : round.status === 'error' ? (
+                                  <p className="local-reply-error" role="alert">{round.error} 可以在下方调整要求后重试。</p>
+                                ) : round.suggestion ? (
+                                  <p className="local-reply-text">{round.suggestion.replacement}</p>
+                                ) : null}
+                              </div>
+                            </article>
+                          ))}
+                        </section>
+                      );
+                    }) : (
+                      <div className="local-chat-empty"><MessageSquareText /><span>选中文字，告诉 AI 你想怎样修改。</span></div>
+                    )}
+                  </div>
+                  <div className="local-chat-input">
+                  <form
+                    className="local-edit-composer"
+                    aria-label="局部修改输入框"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void requestLocalEdit();
+                    }}
+                  >
+                    <textarea
+                      ref={localInstructionRef}
+                      aria-label="局部修改要求"
+                      aria-describedby="local-edit-shortcuts"
+                      rows={2}
+                      value={localInstruction}
+                      readOnly={busy === 'local'}
+                      onChange={(event) => setLocalInstruction(event.target.value)}
+                      onCompositionStart={() => { localInstructionComposingRef.current = true; }}
+                      onCompositionEnd={() => { localInstructionComposingRef.current = false; }}
+                      onKeyDown={(event) => {
+                        if (event.key !== 'Enter' || event.shiftKey || localInstructionComposingRef.current
+                          || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                        event.preventDefault();
+                        if (!event.repeat) event.currentTarget.form?.requestSubmit();
+                      }}
+                      placeholder={activeLocalSession?.rounds.length ? '继续补充要求，例如：再自然一点，保留上一版的动作描写' : '告诉 AI 这段要怎么改，例如：增加动作描写，保持原意'}
+                    />
+                    <div className="local-edit-composer-actions">
+                      <span id="local-edit-shortcuts">Enter 发送 · Shift+Enter 换行</span>
+                    <button
+                      type="submit"
+                      className="local-edit-send"
+                      aria-label={busy === 'local' ? '正在生成修改' : '生成修改'}
+                      title={busy === 'local' ? '正在生成修改' : '生成修改（Enter）'}
+                      disabled={!localSessionIsCurrent || !localInstruction.trim() || Boolean(busy)}
+                    >
+                      {busy === 'local' ? <LoaderCircle className="spin" /> : <ArrowUp />}
+                    </button>
+                    </div>
+                  </form>
+                  </div>
+                </>
+              ) : null}
+              {suggestionTab === 'full' && !isViewingHistory ? (
+                <div className="full-suggestion-actions">
+                  <button type="button" className="button secondary" disabled={!fullSuggestions.length || isFinal || Boolean(busy)} onClick={acceptAll}>
+                    <Check /> 接受全部
+                  </button>
+                  <button type="button" className="button ghost danger" disabled={!fullSuggestions.length || isFinal || Boolean(busy)} onClick={ignoreAll}>
+                    <X /> 忽略全部
+                  </button>
                 </div>
               ) : null}
-              <div className="suggestion-list" ref={suggestionListRef}>
-                {visibleSuggestions.length ? visibleSuggestions.map((suggestion, index) => {
+              {suggestionTab === 'full' ? (
+              <div className="suggestion-list">
+                {fullSuggestions.length ? fullSuggestions.map((suggestion, index) => {
                   const resolved = suggestion.status !== 'pending';
-                  const expanded = !resolved || expandedResolved.has(suggestion.id);
+                  const expanded = fullSuggestionExpansion.get(`${visibleVersion}:${suggestion.id}`) ?? !resolved;
                   return (
-                    <article key={suggestion.id} className={`suggestion-card is-${suggestion.status} ${activeId === suggestion.id ? 'is-active' : ''} ${newSuggestionId === suggestion.id ? 'is-new' : ''} ${expanded ? '' : 'is-collapsed'}`}>
+                    <article key={suggestion.id} className={`suggestion-card is-${suggestion.status} ${activeId === suggestion.id ? 'is-active' : ''} ${expanded ? '' : 'is-collapsed'}`}>
                       <div className={`suggestion-toolbar ${isViewingHistory ? 'is-readonly' : ''}`}>
                         <i className="suggestion-index">{String(index + 1).padStart(2, '0')}</i>
                         <button type="button" className="suggestion-meta-compact" onClick={() => setActiveId(suggestion.id)}>
@@ -1439,7 +1816,7 @@ function ReviewScreen({
                             <button
                               type="button"
                               className={`suggestion-action accept-action ${suggestion.status === 'accepted' ? 'is-selected' : ''}`}
-                              disabled={isFinal || suggestion.status === 'accepted'}
+                              disabled={isFinal || Boolean(busy) || suggestion.status === 'accepted'}
                               onClick={() => updateSuggestion(suggestion.id, 'accepted')}
                               aria-label="接受建议"
                               title="接受建议"
@@ -1449,7 +1826,7 @@ function ReviewScreen({
                             <button
                               type="button"
                               className={`suggestion-action ignore-action ${suggestion.status === 'ignored' ? 'is-selected' : ''}`}
-                              disabled={isFinal || suggestion.status === 'ignored'}
+                              disabled={isFinal || Boolean(busy) || suggestion.status === 'ignored'}
                               onClick={() => updateSuggestion(suggestion.id, 'ignored')}
                               aria-label="忽略建议"
                               title="忽略建议"
@@ -1492,9 +1869,17 @@ function ReviewScreen({
                   );
                 }) : (
                   <div className="suggestion-empty">
-                    <Sparkles /><strong>当前没有修改建议</strong><span>{isViewingHistory ? '这个版本没有保存修改建议。' : '可以选中文字进行局部修改，或进行全篇 AI 批改。'}</span>
+                    <Sparkles />
+                    <strong>{hasCompletedFullSuggestions ? '本轮建议已全部处理' : '暂无全文建议'}</strong>
+                    <span>{hasCompletedFullSuggestions
+                      ? isViewingHistory ? '这个版本没有待处理的建议。' : '可以继续 AI 批改，或预览后定稿。'
+                      : isViewingHistory
+                      ? '这个版本没有保存全文建议。'
+                      : isFinal ? '这篇作文没有全文批改建议。' : '点击下方“开始 AI”或“继续 AI”进行全文批改。'}</span>
                   </div>
                 )}
+              </div>
+              ) : null}
               </div>
             </aside>
           ) : null}
@@ -1511,13 +1896,7 @@ function ReviewScreen({
             </>
           ) : (
             <>
-              <button type="button" className="button ghost danger" disabled={!suggestions.length || isFinal || Boolean(busy)} onClick={ignoreAll}>
-                <X /> 忽略全部
-              </button>
-              <button type="button" className="button secondary" disabled={!suggestions.length || isFinal || Boolean(busy)} onClick={acceptAll}>
-                <Check /> 接受全部
-              </button>
-              <button type="button" className="button secondary" disabled={isFinal || Boolean(busy)} onClick={persist}>
+              <button type="button" className="button secondary" title="保存草稿（Ctrl+S / ⌘S）" disabled={isFinal || Boolean(busy)} onClick={() => void persist()}>
                 {busy === 'save' ? <LoaderCircle className="spin" /> : <Save />} 保存草稿
               </button>
               <button type="button" className="button secondary" disabled={isFinal || Boolean(busy)} onClick={() => void saveAsNewVersion()}>
@@ -1741,6 +2120,7 @@ function SettingsScreen({
   };
 
   const save = async () => {
+    if (busy) return;
     setBusy('save');
     try {
       const settings = await desktopApi.saveSettings(form);
@@ -1753,6 +2133,8 @@ function SettingsScreen({
       setBusy(null);
     }
   };
+
+  useSaveShortcut(save);
 
   const test = async () => {
     setBusy('test');
@@ -1834,6 +2216,8 @@ function SettingsScreen({
           </div>
           <CommonTagsEditor tags={form.commonTags} onChange={(tags) => update('commonTags', tags)} />
         </div>
+
+        <AppUpdateSettings />
 
         <div className="settings-panel prompt-settings panel">
           <div className="section-title"><strong>作文批改提示词</strong></div>
@@ -2032,6 +2416,8 @@ export default function App() {
           />
         ) : null}
       </div>
+
+      <AppUpdateNotice />
 
       {toast ? (
         <output className={`toast is-${toast.tone}`}>

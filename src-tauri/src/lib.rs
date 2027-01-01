@@ -229,6 +229,16 @@ struct LocalEditInput {
     #[serde(default)]
     occurrence: u32,
     instruction: String,
+    #[serde(default)]
+    draft_text: String,
+    #[serde(default)]
+    conversation: Vec<LocalEditExchange>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocalEditExchange {
+    instruction: String,
+    replacement: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -251,7 +261,21 @@ struct RevisionInput {
     essay_id: String,
     version: u32,
     content: String,
+    #[serde(deserialize_with = "deserialize_full_suggestions")]
     suggestions: Vec<ReviewSuggestion>,
+}
+
+fn deserialize_full_suggestions<'de, D>(deserializer: D) -> Result<Vec<ReviewSuggestion>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let suggestions = Vec::<ReviewSuggestion>::deserialize(deserializer)?;
+    Ok(suggestions
+        .into_iter()
+        .filter(|suggestion| {
+            !suggestion.id.starts_with("local-") && suggestion.kind != "局部修改"
+        })
+        .collect())
 }
 
 #[derive(Debug, Deserialize)]
@@ -835,12 +859,19 @@ fn build_local_edit_user_prompt(
     content: &str,
     selected_text: &str,
     instruction: &str,
-    history: &EssayHistory,
+    draft_text: &str,
+    conversation: &[LocalEditExchange],
 ) -> String {
+    let draft = if draft_text.trim().is_empty() { selected_text } else { draft_text };
+    let exchanges = conversation.iter().enumerate().map(|(index, exchange)| {
+        format!("第 {} 轮要求：\n{}\n第 {} 轮改写结果：\n{}", index + 1, exchange.instruction, index + 1, exchange.replacement)
+    }).collect::<Vec<_>>().join("\n\n");
     format!(
-        "{}\n\n【本次局部修改】\n用户选中的原文：\n{}\n\n用户的直接要求：\n{}\n\n请只改写选中的原文。不要扩写选区之外的内容，不要改变作文中的事实，返回可直接替换选区的文字。必须保留选区中的回车位置、空行和段落结构，按原有换行逐行改写，不合并或拆分段落。",
-        build_review_user_prompt(title, requirements, review_prompt, content, history),
+        "{}\n\n【本次页面中该选区的对话】\n{}\n\n【本次局部修改】\n当前正文中的选区（仅用于定位替换范围）：\n{}\n\n【本轮修改基稿】\n{}\n\n用户的直接要求：\n{}\n\n请基于本轮修改基稿继续调整，结合前面各轮要求和结果，不要重新退回原稿。只改选区，不要扩写选区之外的内容，不要改变作文中的事实。必须返回选区的完整改写结果，不要只返回新增片段，也不要返回全文。必须保留当前选区中的回车位置、空行和段落结构，按原有换行逐行改写，不合并或拆分段落。",
+        build_review_user_prompt(title, requirements, review_prompt, content, &EssayHistory::default()),
+        if exchanges.is_empty() { "这是首次修改。" } else { &exchanges },
         selected_text,
+        draft,
         instruction
     )
 }
@@ -1313,7 +1344,6 @@ async fn request_local_edit(
         return Err("选中的文字与当前正文不一致，请重新选择。".to_string());
     }
 
-    let history = read_history(&directory, &metadata)?;
     let user_prompt = build_local_edit_user_prompt(
         &metadata.title,
         &metadata.requirements,
@@ -1321,22 +1351,16 @@ async fn request_local_edit(
         &content,
         &selected_text,
         &instruction,
-        &history,
+        &input.draft_text,
+        &input.conversation,
     );
     let system_prompt = format!(
         "{}\n\n你现在执行局部修改任务。必须保留学生的真实经历、立意和语言水平，只改用户选中的文字并遵循用户的直接要求。严格返回 JSON：{{\"replacement\":\"可直接替换选区的文字\",\"reason\":\"一句话说明如何满足要求\"}}。不要返回 Markdown。",
         settings.review_prompt.trim()
     );
-    let raw = request_chat_recorded(
-        &app,
+    let raw = request_chat(
         &settings,
         &api_key,
-        ConversationContext {
-            kind: "局部修改".to_string(),
-            essay_id: Some(metadata.id.clone()),
-            essay_title: Some(metadata.title.clone()),
-            version: Some(metadata.current_version),
-        },
         system_prompt,
         user_prompt,
     )
@@ -1375,19 +1399,6 @@ async fn request_local_edit(
         applied_occurrence: None,
         status: pending_status(),
     };
-    let action = format!("局部 AI 修改：{}", truncate(&instruction, 80));
-    append_history(
-        &directory,
-        &metadata,
-        history_entry(
-            input.version,
-            &action,
-            &metadata,
-            &content,
-            vec![suggestion.clone()],
-        ),
-    )?;
-
     Ok(suggestion)
 }
 
@@ -1861,6 +1872,25 @@ mod tests {
     }
 
     #[test]
+    fn revision_saves_only_full_review_suggestions() {
+        let input: RevisionInput = serde_json::from_value(serde_json::json!({
+            "essayId": "essay-test",
+            "version": 2,
+            "content": "第一段。\n\n局部修改后的正文。",
+            "suggestions": [
+                { "id": "s01", "kind": "错别字", "status": "accepted" },
+                { "id": "local-01", "kind": "语句替换", "status": "pending" },
+                { "id": "legacy-local", "kind": "局部修改", "status": "ignored" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(input.suggestions.len(), 1);
+        assert_eq!(input.suggestions[0].id, "s01");
+        assert_eq!(input.suggestions[0].status, "accepted");
+        assert_eq!(input.content, "第一段。\n\n局部修改后的正文。");
+    }
+
+    #[test]
     fn extracts_json_from_fenced_model_output() {
         assert_eq!(
             extract_json("```json\n{\"suggestions\":[]}\n```").unwrap(),
@@ -2049,7 +2079,6 @@ mod tests {
 
     #[test]
     fn includes_direct_instruction_in_local_edit_request() {
-        let history = EssayHistory::default();
         let prompt = build_local_edit_user_prompt(
             "雨夜",
             "写清楚人物动作",
@@ -2057,12 +2086,42 @@ mod tests {
             "我推开门，看见妈妈站在灯下。",
             "妈妈站在灯下",
             "增加动作和神态描写，不改变事实",
-            &history,
+            "",
+            &[],
         );
         assert!(prompt.contains("【本次局部修改】"));
         assert!(prompt.contains("妈妈站在灯下"));
         assert!(prompt.contains("增加动作和神态描写，不改变事实"));
         assert!(prompt.contains("【当前待批改正文】\n我推开门，看见妈妈站在灯下。"));
+    }
+
+    #[test]
+    fn local_edit_input_accepts_older_clients_without_chat_context() {
+        let input: LocalEditInput = serde_json::from_value(serde_json::json!({
+            "essayId": "essay-test", "version": 2, "content": "原文。",
+            "selectedText": "原文。", "instruction": "增加细节"
+        })).unwrap();
+        assert!(input.draft_text.is_empty());
+        assert!(input.conversation.is_empty());
+    }
+
+    #[test]
+    fn local_edit_prompt_keeps_the_conversation_and_the_chosen_reply_as_its_base() {
+        let conversation = vec![
+            LocalEditExchange { instruction: "增加动作".to_string(), replacement: "第一种动作描写。".to_string() },
+            LocalEditExchange { instruction: "再加环境".to_string(), replacement: "第二种环境描写。".to_string() },
+        ];
+        let prompt = build_local_edit_user_prompt(
+            "雨夜", "写清楚经过", "保持学生语气", "原文。", "原文。",
+            "用第一种，但更简短", "第一种动作描写。", &conversation,
+        );
+        assert!(prompt.contains("第 1 轮要求：\n增加动作"));
+        assert!(prompt.contains("第 1 轮改写结果：\n第一种动作描写。"));
+        assert!(prompt.contains("第 2 轮改写结果：\n第二种环境描写。"));
+        assert!(prompt.contains("【本轮修改基稿】\n第一种动作描写。"));
+        assert!(prompt.contains("用户的直接要求：\n用第一种，但更简短"));
+        assert!(prompt.contains("必须返回选区的完整改写结果"));
+        assert!(!prompt.contains("【此前完整修改历程】"));
     }
 
     #[test]
@@ -2262,6 +2321,14 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            #[cfg(desktop)]
+            {
+                app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
+                app.handle().plugin(tauri_plugin_process::init())?;
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             print_current_window,
             load_settings,

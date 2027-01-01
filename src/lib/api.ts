@@ -65,6 +65,8 @@ export const desktopApi = {
     selectedText: string;
     occurrence: number;
     instruction: string;
+    draftText: string;
+    conversation: { instruction: string; replacement: string }[];
   }) => invoke<ReviewSuggestion>('request_local_edit', { input }),
 
   saveRevision: (input: {
