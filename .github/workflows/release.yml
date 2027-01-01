@@ -130,9 +130,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Use the workflow commit, not the release tag. An older tag can still
+      # require platforms that this run no longer builds.
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.RELEASE_TAG }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -153,5 +153,5 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/update-manifest"
           gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/update-manifest/latest.json"
-          node scripts/validate-release.mjs "$RELEASE_TAG" "$RUNNER_TEMP/update-manifest/latest.json"
+          node scripts/validate-release.mjs --manifest "$RELEASE_TAG" "$RUNNER_TEMP/update-manifest/latest.json"
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest=true --jq .html_url

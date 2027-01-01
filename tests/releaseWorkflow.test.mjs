@@ -112,6 +112,13 @@ test('a release-list permission error does not create another draft', linuxStep,
   assert.ok(!result.calls.some(call => call.method === 'POST'));
 });
 
+test('publish validates the manifest from the workflow commit', () => {
+  const publishJob = workflow.slice(workflow.indexOf('\n  publish:'));
+  assert.match(publishJob, /uses: actions\/checkout@v4\n/);
+  assert.doesNotMatch(publishJob, /ref: \$\{\{ env\.RELEASE_TAG \}\}/);
+  assert.match(publishJob, /validate-release\.mjs --manifest/);
+});
+
 test('publication downloads a draft asset and publishes through numeric IDs', linuxStep, () => {
   const platforms = Object.fromEntries(['darwin-aarch64', 'windows-x86_64']
     .map(target => [target, { signature: 'test', url: `https://example.com/${target}` }]));

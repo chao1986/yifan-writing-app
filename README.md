@@ -43,6 +43,8 @@ npm run tauri dev
 npm run tauri build
 ```
 
+功能代码提交后，用 `npm run release` 发布新版本；也可指定版本，例如 `npm run release -- 0.1.30`。不指定时默认递增补丁号。脚本会检查、测试、同步版本、打标签并推送，从而触发 GitHub 自动打包。
+
 ## 首次使用
 
 1. 打开“设置”。

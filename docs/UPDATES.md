@@ -37,19 +37,22 @@ Mac 任务使用 `macos-15-intel` 构建机，输出 `aarch64-apple-darwin`。`m
 
 如果某次发布因工作流错误失败，修复工作流并推送到主分支后，应在 **Actions → Publish desktop update → Run workflow** 中选择修复后的主分支，再填写原标签（例如 `v0.1.22`）发起新运行。旧运行的 “Re-run jobs” 使用原来的工作流提交，无法加载后续修复。已有同版本草稿会按 Release ID 复用，不必删除标签或提前公开草稿。
 
+`publish` 任务使用当前工作流提交中的校验脚本，不再检出旧标签里的脚本。否则会出现安装包已经按新平台打好，但旧标签仍要求 `darwin-x86_64`，从而报 `latest.json 缺少 darwin-x86_64 的签名或更新包`。
+
 ## 后续发布
 
-1. 同步修改以下版本号：`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`。Cargo 构建会同步原生锁文件。
-2. 运行测试并提交代码。
-3. 推送匹配的 `v版本号` 标签。也可在 Actions 中手动运行工作流，填写已推送的标签。
-
-例如下一版使用 `0.1.23`，对应标签必须是 `v0.1.23`。发布前可检查：
+功能代码提交到 `main` 后，只需运行：
 
 ```bash
-node scripts/validate-release.mjs v0.1.23
+npm run release
+npm run release -- 0.1.30
 ```
 
-版本不匹配、签名密钥缺失，或发布包不齐全都会阻止公开发布。已经公开的版本不能覆盖重发，应递增版本号。
+不指定版本时，脚本会在当前版本已经公开发布后自动递增补丁号，例如 `0.1.22` → `0.1.23`。指定版本时按该版本发布，例如 `0.1.30`。脚本会检查工作区是否干净、版本是否可发布，运行前端和 Rust 测试，同步 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 和 `src-tauri/Cargo.lock`，提交版本变更，打上 `v版本号` 标签并推送到 GitHub。标签推送会触发现有的自动打包流程。
+
+如果当前版本已经打了标签但还没有公开发布，脚本会停止，不会升到下一版。这时应等待 Actions 完成，或在 **Actions → Publish desktop update → Run workflow** 中重跑原标签。已经公开的版本不能覆盖重发。
+
+版本不匹配、签名密钥缺失，或发布包不齐全都会阻止公开发布。
 
 ## 在当前 Mac 上手动打包
 

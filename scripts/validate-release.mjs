@@ -24,16 +24,26 @@ export function validateManifest(manifest, version) {
 }
 
 function main() {
+  if (process.argv[2] === '--manifest') {
+    const version = validateVersions(process.argv[3], {});
+    if (!process.argv[4]) throw new Error('缺少 latest.json 路径。');
+    validateManifest(JSON.parse(fs.readFileSync(process.argv[4], 'utf8')), version);
+    console.log(`发布清单检查通过：v${version}`);
+    return;
+  }
   const read = (relative) => fs.readFileSync(new URL(relative, import.meta.url), 'utf8');
   const pkg = JSON.parse(read('../package.json'));
   const lock = JSON.parse(read('../package-lock.json'));
   const config = JSON.parse(read('../src-tauri/tauri.conf.json'));
   const cargoVersion = read('../src-tauri/Cargo.toml').match(/^\[package\][\s\S]*?^version\s*=\s*"([^"]+)"/m)?.[1];
+  const cargoLockVersion = read('../src-tauri/Cargo.lock').match(/\[\[package\]\]\nname = "yifan-writing-app"\nversion = "([^"]+)"/)?.[1];
   const version = validateVersions(process.argv[2], {
     'package.json': pkg.version,
-    'package-lock.json': lock.packages[''].version,
+    'package-lock.json': lock.version,
+    'package-lock.json packages': lock.packages[''].version,
     'tauri.conf.json': config.version,
     'Cargo.toml': cargoVersion,
+    'Cargo.lock': cargoLockVersion,
   });
   if (!config.bundle?.createUpdaterArtifacts || !config.plugins?.updater?.pubkey) {
     throw new Error('缺少更新包生成配置或更新签名公钥。');
