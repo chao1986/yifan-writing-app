@@ -113,7 +113,7 @@ test('a release-list permission error does not create another draft', linuxStep,
 });
 
 test('publication downloads a draft asset and publishes through numeric IDs', linuxStep, () => {
-  const platforms = Object.fromEntries(['darwin-aarch64', 'darwin-x86_64', 'windows-x86_64']
+  const platforms = Object.fromEntries(['darwin-aarch64', 'windows-x86_64']
     .map(target => [target, { signature: 'test', url: `https://example.com/${target}` }]));
   const result = runStep(publish, { assetId: 777, manifest: { version, platforms } });
   assert.equal(result.status, 0, result.stderr);

@@ -9,12 +9,12 @@ test('publishing requires a matching stable version across all project files', (
 });
 
 test('a release needs signed HTTPS artifacts for every supported platform', () => {
-  const platforms = Object.fromEntries(['darwin-aarch64', 'darwin-x86_64', 'windows-x86_64']
+  const platforms = Object.fromEntries(['darwin-aarch64', 'windows-x86_64']
     .map((target) => [target, { signature: 'test-signature', url: `https://example.com/${target}` }]));
   validateManifest({ version: '0.1.22', platforms }, '0.1.22');
   assert.throws(() => validateManifest({ version: '0.1.21', platforms }, '0.1.22'), /版本/);
-  delete platforms['darwin-x86_64'];
-  assert.throws(() => validateManifest({ version: '0.1.22', platforms }, '0.1.22'), /darwin-x86_64/);
-  platforms['darwin-x86_64'] = { signature: 'test', url: 'http://example.com/update' };
+  delete platforms['darwin-aarch64'];
+  assert.throws(() => validateManifest({ version: '0.1.22', platforms }, '0.1.22'), /darwin-aarch64/);
+  platforms['darwin-aarch64'] = { signature: 'test', url: 'http://example.com/update' };
   assert.throws(() => validateManifest({ version: '0.1.22', platforms }, '0.1.22'), /HTTPS/);
 });

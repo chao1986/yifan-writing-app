@@ -14,7 +14,7 @@ export function validateVersions(tag, versions) {
 
 export function validateManifest(manifest, version) {
   if (manifest.version?.replace(/^v/, '') !== version) throw new Error('latest.json 版本不一致。');
-  for (const target of ['darwin-aarch64', 'darwin-x86_64', 'windows-x86_64']) {
+  for (const target of ['darwin-aarch64', 'windows-x86_64']) {
     const entry = manifest.platforms?.[target];
     if (!entry || typeof entry.signature !== 'string' || !entry.signature.trim()) {
       throw new Error(`latest.json 缺少 ${target} 的签名或更新包。`);

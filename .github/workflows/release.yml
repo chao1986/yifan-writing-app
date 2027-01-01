@@ -87,11 +87,10 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - runner: macos-latest
+          # macos-latest is an ARM hosted runner. Build the Apple Silicon app on
+          # the Intel pool and cross-compile; the output target stays aarch64.
+          - runner: macos-15-intel
             target: aarch64-apple-darwin
-            bundles: app,dmg
-          - runner: macos-latest
-            target: x86_64-apple-darwin
             bundles: app,dmg
           - runner: windows-latest
             target: x86_64-pc-windows-msvc

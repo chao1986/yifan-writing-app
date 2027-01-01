@@ -29,7 +29,9 @@ git tag v0.1.22
 git push origin v0.1.22
 ```
 
-`.github/workflows/release.yml` 会先建立草稿 Release，再依次构建 Apple Silicon Mac、Intel Mac 和 Windows x64 的包。所有平台构建成功、`latest.json` 包含完整签名和下载地址后，才会公开发布。任何一项失败，Release 保持草稿，可修复构建环境后重新运行同一工作流。
+`.github/workflows/release.yml` 会先建立草稿 Release，再依次构建 Apple Silicon Mac 和 Windows x64 的包。当前不再发布 Intel Mac 包。所有平台构建成功、`latest.json` 包含完整签名和下载地址后，才会公开发布。任何一项失败，Release 保持草稿，可修复构建环境后重新运行同一工作流。
+
+Mac 任务使用 `macos-15-intel` 构建机，输出 `aarch64-apple-darwin`。`macos-latest` 是 ARM 托管机，高峰期容易排队；Intel 构建机通过 macOS SDK 交叉编译 Apple Silicon 包，构建机架构不影响所指定的输出架构。若报 `The job was not acquired by Runner`，任务尚未执行到项目代码；这是执行机器分配失败，可等待后重试。切换资源池也无法保证不会排队。
 
 旧客户端没有更新插件，必须手动安装一次 0.1.22。之后发布 0.1.23 等更高版本，才能通过客户端完成升级。
 

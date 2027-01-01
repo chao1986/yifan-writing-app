@@ -4692,7 +4692,19 @@ label textarea,
 }
 
 .print-essay-heading {
-  display: none;
+  margin: 0 0 1.5em;
+  text-align: center;
+  break-after: avoid;
+}
+
+.print-essay-heading h1 {
+  margin: 0;
+  color: inherit;
+  font-family: inherit;
+  font-size: clamp(22px, 2vw, 26px);
+  font-weight: 700;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 @page {
