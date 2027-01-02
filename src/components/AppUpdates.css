@@ -1,3 +1,7 @@
+.app-update-settings {
+  grid-column: 1 / -1;
+}
+
 .app-update-settings .section-title {
   display: flex;
   align-items: center;

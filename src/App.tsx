@@ -44,8 +44,9 @@ import {
 import './App.css';
 import { AppUpdateNotice, AppUpdateSettings } from './components/AppUpdates';
 import { desktopApi } from './lib/api';
-import { applyEdits, countEssayCharacters, findOccurrence, preserveLineBreaks, readEditableText } from './lib/essayText';
-import type { TextEdit } from './lib/essayText';
+import { countEssayCharacters, findOccurrence, readEditableText } from './lib/essayText';
+import { changeFullSuggestions, undoFullReviewBatch } from './lib/fullReview';
+import type { FullReviewBatch } from './lib/fullReview';
 import { applyLocalEdit, undoLocalEdit } from './lib/localEdits';
 import type { LocalEditRound, LocalEditSession } from './lib/localEdits';
 import { indentEditableParagraph, indentTextareaParagraph } from './lib/paragraphIndent';
@@ -67,6 +68,7 @@ type ReviewView = 'annotated' | 'preview';
 type SuggestionTab = 'local' | 'full';
 type ThemeMode = 'light' | 'dark';
 type Toast = { tone: 'success' | 'error'; title: string; detail?: string };
+type FullReviewUndo = FullReviewBatch & { savedBefore: boolean; expansionBefore: Map<string, boolean> };
 
 const MAX_ESSAY_TAGS = 8;
 const MAX_COMMON_TAGS = 20;
@@ -800,7 +802,7 @@ function NewEssayScreen({
           </div>
           <div className="privacy-note">
             <ShieldCheck />
-            <span>作文文件保存在本地。点击 AI 批改时，会连同写作要求、本篇批改提示词、当前正文和此前修改历程一起发送。</span>
+            <span>作文文件保存在本地。点击 AI 批改时，会发送写作要求、本篇批改提示词、当前正文和精简的修改摘要。</span>
           </div>
         </div>
 
@@ -887,6 +889,7 @@ function ReviewScreen({
   const [viewedVersion, setViewedVersion] = useState<EssayVersionDetail | null>(null);
   const [localInstruction, setLocalInstruction] = useState('');
   const [fullSuggestionExpansion, setFullSuggestionExpansion] = useState<Map<string, boolean>>(() => new Map());
+  const [fullBatchUndo, setFullBatchUndo] = useState<FullReviewUndo[]>([]);
   const [hiddenFullSuggestions, setHiddenFullSuggestions] = useState<Set<string>>(() => new Set(
     initial.suggestions.filter((item) => !isLocalSuggestion(item) && item.status !== 'pending')
       .map((item) => `draft:${initial.metadata.currentVersion}:${item.id}`),
@@ -904,9 +907,6 @@ function ReviewScreen({
   const pendingEditorSelectionRef = useRef<EditorSelection | null>(null);
   const editorInputRevisionRef = useRef(0);
   const editorDirtyRef = useRef(false);
-  const suggestionStatusesRef = useRef(
-    new Map(initial.suggestions.map((suggestion) => [suggestion.id, suggestion.status])),
-  );
   const [busy, setBusy] = useState<'save' | 'review' | 'final' | 'local' | 'new-version' | 'restore' | 'version' | 'print' | null>(null);
   const isFinal = detail.metadata.status === '已定稿';
   const requirements = detail.metadata.requirements;
@@ -917,14 +917,18 @@ function ReviewScreen({
   const visibleSuggestions = isViewingHistory ? viewedVersion!.suggestions : suggestions;
   const visibleVersion = isViewingHistory ? viewedVersion!.version : detail.metadata.currentVersion;
   const visibleSuggestionScope = isViewingHistory ? 'snapshot' : 'draft';
-  const hasPendingFullSuggestions = suggestions.some((item) => !isLocalSuggestion(item) && item.status === 'pending');
-  const hasVisiblePendingFullSuggestions = visibleSuggestions.some((item) => !isLocalSuggestion(item) && item.status === 'pending');
   const fullSuggestions = useMemo(
     () => visibleSuggestions.filter((suggestion) => !isLocalSuggestion(suggestion)
-      && hasVisiblePendingFullSuggestions
       && !hiddenFullSuggestions.has(`${visibleSuggestionScope}:${visibleVersion}:${suggestion.id}`)),
-    [visibleSuggestions, visibleVersion, visibleSuggestionScope, hasVisiblePendingFullSuggestions, hiddenFullSuggestions],
+    [visibleSuggestions, visibleVersion, visibleSuggestionScope, hiddenFullSuggestions],
   );
+  const pendingFullSuggestionCount = fullSuggestions.filter((item) => item.status === 'pending').length;
+  const lastFullBatch = fullBatchUndo[fullBatchUndo.length - 1];
+  const fullReviewHint = fullSuggestions.length
+    ? pendingFullSuggestionCount
+      ? `还有 ${pendingFullSuggestionCount} 条建议待处理；全部接受或忽略并保存后，可再次 AI修改。`
+      : '建议已全部处理，保存草稿后可再次 AI修改。'
+    : '';
   const hasCompletedFullSuggestions = visibleSuggestions.some((suggestion) => !isLocalSuggestion(suggestion)
     && suggestion.status !== 'pending');
   const activeLocalSession = localSessions.find((session) => session.id === activeLocalSessionId);
@@ -960,12 +964,6 @@ function ReviewScreen({
   useEffect(() => {
     void refreshVersions();
   }, [detail.metadata.currentVersion, refreshVersions]);
-
-  useEffect(() => {
-    suggestionStatusesRef.current = new Map(
-      suggestions.map((suggestion) => [suggestion.id, suggestion.status]),
-    );
-  }, [suggestions]);
 
   const saveTags = async () => {
     setSavingTags(true);
@@ -1048,6 +1046,7 @@ function ReviewScreen({
       const result = undoing ? undoLocalEdit(currentContent, session) : applyLocalEdit(currentContent, session, round);
       setContent(result.text);
       setLocalSessions((current) => current.map((item) => item.id === session.id ? result.session : item));
+      setFullBatchUndo([]);
       setActiveLocalSessionId(session.id);
       setLocalSelectionExpanded(false);
       setSaved(false);
@@ -1057,145 +1056,52 @@ function ReviewScreen({
     }
   };
 
-  const updateSuggestion = (id: string, nextStatus: 'accepted' | 'ignored') => {
+  const updateSuggestion = (id: string, choice: 'accepted' | 'ignored') => {
     if (busy || isFinal || isViewingHistory) return;
     const suggestion = suggestions.find((item) => item.id === id);
     if (!suggestion) return;
-    const currentStatus = suggestionStatusesRef.current.get(id) ?? suggestion.status;
-    if (currentStatus === nextStatus) return;
-    let replacement = suggestion.replacement;
-    if (nextStatus === 'accepted') {
-      try {
-        replacement = preserveLineBreaks(suggestion.original, replacement);
-      } catch (error) {
-        notify({ tone: 'error', title: '暂未应用这条建议', detail: getErrorMessage(error) });
-        return;
-      }
+    const status = suggestion.status === choice ? 'pending' : choice;
+    const result = changeFullSuggestions({ content: readCurrentDraft(), suggestions }, [id], status);
+    if (!result.changedIds.length) {
+      if (result.failedIds.length) notify({ tone: 'error', title: '暂未完成这次操作', detail: '相关文字已变化或段落结构不一致，请检查原文。' });
+      return;
     }
-    suggestionStatusesRef.current.set(id, nextStatus);
-
-    const currentContent = readCurrentDraft();
-    let appliedOccurrence = suggestion.appliedOccurrence;
-    if (nextStatus === 'accepted') {
-      const result = applyEdits(currentContent, [
-        { id, target: suggestion.original, replacement, occurrence: suggestion.occurrence },
-      ]);
-      appliedOccurrence = result.applied.find((item) => item.id === id)?.occurrence;
-      setContent(result.text);
-    } else if (currentStatus === 'accepted') {
-      const result = applyEdits(currentContent, [
-        {
-          id,
-          target: suggestion.replacement,
-          replacement: suggestion.original,
-          occurrence: suggestion.appliedOccurrence ?? 0,
-        },
-      ]);
-      appliedOccurrence = undefined;
-      setContent(result.text);
-    }
-    setSuggestions((current) =>
-      current.map((item) =>
-        item.id === id ? { ...item, replacement, appliedOccurrence, status: nextStatus } : item,
-      ),
-    );
+    setContent(result.state.content);
+    setSuggestions(result.state.suggestions);
+    setFullBatchUndo([]);
     setActiveId(id);
-    if (!isLocalSuggestion(suggestion)) collapseFullSuggestions([id]);
+    if (status === 'pending') {
+      setFullSuggestionExpansion((current) => new Map(current).set(`draft:${detail.metadata.currentVersion}:${id}`, true));
+    } else collapseFullSuggestions([id]);
     setSaved(false);
   };
 
-  const acceptAll = () => {
-    if (isFinal || isViewingHistory) return;
-    const targetIds = new Set(fullSuggestions.map((suggestion) => suggestion.id));
-    const statuses = suggestionStatusesRef.current;
-    const transitions = suggestions.map((suggestion) => ({
-      suggestion,
-      status: statuses.get(suggestion.id) ?? suggestion.status,
-    }));
-    collapseFullSuggestions(transitions
-      .filter(({ suggestion, status }) => targetIds.has(suggestion.id) && status === 'accepted')
-      .map(({ suggestion }) => suggestion.id));
-    if (transitions.filter(({ suggestion }) => targetIds.has(suggestion.id)).every(({ status }) => status === 'accepted')) return;
-
-    // One suggestion that reflows the paragraphs must not block the rest.
-    const edits: TextEdit[] = [];
-    const rewritten = new Map<string, string>();
-    let reflowed = 0;
-    transitions.forEach(({ suggestion, status }) => {
-      if (!targetIds.has(suggestion.id) || status === 'accepted') return;
-      let replacement: string;
+  const applyFullBatch = (action: 'accepted' | 'ignored') => {
+    if (busy || isFinal || isViewingHistory || !fullSuggestions.length) return;
+    const before = { content: readCurrentDraft(), suggestions };
+    if (lastFullBatch?.action === action) {
       try {
-        replacement = preserveLineBreaks(suggestion.original, suggestion.replacement);
-      } catch {
-        reflowed += 1;
-        return;
+        const restored = undoFullReviewBatch(before, lastFullBatch);
+        setContent(restored.content);
+        setSuggestions(restored.suggestions);
+        setFullBatchUndo((current) => current.slice(0, -1));
+        setFullSuggestionExpansion(new Map(lastFullBatch.expansionBefore));
+        setSaved(lastFullBatch.savedBefore);
+      } catch (error) {
+        setFullBatchUndo([]);
+        notify({ tone: 'error', title: '暂未撤销批量操作', detail: getErrorMessage(error) });
       }
-      rewritten.set(suggestion.id, replacement);
-      edits.push({
-        id: suggestion.id,
-        target: suggestion.original,
-        replacement,
-        occurrence: suggestion.occurrence,
-      });
-    });
-
-    const result = applyEdits(readCurrentDraft(), edits);
-    const landed = new Map(result.applied.map(({ id, occurrence }) => [id, occurrence]));
-    setContent(result.text);
-    setSuggestions(
-      transitions.map(({ suggestion, status }) => {
-        if (!targetIds.has(suggestion.id) || status === 'accepted') return suggestion;
-        // Only the edits that actually reached the text may claim to be accepted,
-        // otherwise undo would later look for a replacement that is not there.
-        if (!landed.has(suggestion.id)) return suggestion;
-        statuses.set(suggestion.id, 'accepted');
-        return {
-          ...suggestion,
-          replacement: rewritten.get(suggestion.id) ?? suggestion.replacement,
-          appliedOccurrence: landed.get(suggestion.id),
-          status: 'accepted' as const,
-        };
-      }),
-    );
-    collapseFullSuggestions(result.applied.map(({ id }) => id));
-    setSaved(false);
-    const skipped = edits.length - result.applied.length + reflowed;
-    if (skipped > 0) {
-      notify({
-        tone: 'error',
-        title: `${skipped} 条建议未能应用`,
-        detail: reflowed > 0
-          ? '这些建议改变了原文的段落或换行数量，请逐条查看后手动处理。'
-          : '这些建议与已接受的修改位置重叠，请逐条查看后手动处理。',
-      });
+      return;
     }
-  };
-
-  const ignoreAll = () => {
-    if (isFinal || isViewingHistory) return;
-    const targetIds = new Set(fullSuggestions.map((suggestion) => suggestion.id));
-    const statuses = suggestionStatusesRef.current;
-    const transitions = suggestions.filter((suggestion) => targetIds.has(suggestion.id)).map((suggestion) => ({
-      suggestion,
-      status: statuses.get(suggestion.id) ?? suggestion.status,
-    }));
-    collapseFullSuggestions(transitions.map(({ suggestion }) => suggestion.id));
-    if (transitions.every(({ status }) => status === 'ignored')) return;
-    transitions.forEach(({ suggestion }) => statuses.set(suggestion.id, 'ignored'));
-    const edits: TextEdit[] = transitions
-      .filter(({ status }) => status === 'accepted')
-      .map(({ suggestion }) => ({
-        id: suggestion.id,
-        target: suggestion.replacement,
-        replacement: suggestion.original,
-        occurrence: suggestion.appliedOccurrence ?? 0,
-      }));
-    const result = applyEdits(readCurrentDraft(), edits);
-    setContent(result.text);
-    setSuggestions((current) =>
-      current.map((item) => !targetIds.has(item.id) ? item : { ...item, appliedOccurrence: undefined, status: 'ignored' }),
-    );
-    setSaved(false);
+    const result = changeFullSuggestions(before, fullSuggestions.map((item) => item.id), action);
+    if (result.changedIds.length) {
+      setContent(result.state.content);
+      setSuggestions(result.state.suggestions);
+      setFullBatchUndo((current) => [...current, { action, before, after: result.state, savedBefore: saved && before.content === content, expansionBefore: new Map(fullSuggestionExpansion) }]);
+      collapseFullSuggestions(fullSuggestions.map((item) => item.id));
+      setSaved(false);
+    }
+    if (result.failedIds.length) notify({ tone: 'error', title: `${result.failedIds.length} 条建议未完成操作`, detail: '相关文字已变化、与其他建议重叠或段落结构不一致，请逐条处理。' });
   };
 
   const toggleResolvedSuggestion = (id: string) => {
@@ -1333,6 +1239,7 @@ function ReviewScreen({
       readCurrentDraft();
       setDetail(savedDetail);
       hideSavedFullSuggestions(savedDetail.suggestions, savedDetail.metadata.currentVersion);
+      setFullBatchUndo([]);
       setSaved(editorInputRevisionRef.current === revision);
       await refreshVersions();
       notify({ tone: 'success', title: '草稿已保存' });
@@ -1359,6 +1266,7 @@ function ReviewScreen({
       setContent(next.content);
       setSuggestions(next.suggestions);
       hideSavedFullSuggestions(next.suggestions, next.metadata.currentVersion);
+      setFullBatchUndo([]);
       setActiveId('');
       setViewedVersion(null);
       clearLocalEdit();
@@ -1389,6 +1297,7 @@ function ReviewScreen({
       clearLocalEdit();
       setSaved(true);
       await refreshVersions();
+      setFullBatchUndo([]);
       notify({ tone: 'success', title: `已将第 ${viewedVersion.version} 版恢复到当前草稿`, detail: '已保存的版本保持不变。' });
     } catch (error) {
       notify({ tone: 'error', title: '恢复版本失败', detail: getErrorMessage(error) });
@@ -1398,7 +1307,7 @@ function ReviewScreen({
   };
 
   const continueReview = async () => {
-    if (busy || isFinal || isViewingHistory || hasPendingFullSuggestions) return;
+    if (busy || isFinal || isViewingHistory || fullSuggestions.length) return;
     const currentContent = readCurrentDraft();
     if (!currentContent.trim()) {
       notify({ tone: 'error', title: '请先填写作文正文' });
@@ -1417,6 +1326,7 @@ function ReviewScreen({
       setContent(reviewed.content);
       setSuggestions(reviewed.suggestions);
       setHiddenFullSuggestions(new Set());
+      setFullBatchUndo([]);
       setFullSuggestionExpansion(new Map());
       setActiveId(reviewed.suggestions[0]?.id ?? '');
       setSuggestionTab('full');
@@ -1446,6 +1356,7 @@ function ReviewScreen({
       setContent(finalDetail.content);
       setSuggestions(finalDetail.suggestions);
       hideSavedFullSuggestions(finalDetail.suggestions, finalDetail.metadata.currentVersion);
+      setFullBatchUndo([]);
       setSaved(true);
       setViewedVersion(null);
       clearLocalEdit();
@@ -1569,7 +1480,7 @@ function ReviewScreen({
         </aside>
 
         <div className="review-main">
-          <div className={`review-grid mode-${view}`}>
+          <div className={`review-grid mode-${view} ${isViewingHistory ? 'is-history' : ''}`}>
           <div className="paper panel">
             <div className="panel-head">
               <div className={`paper-heading-title ${view === 'annotated' ? 'is-annotated' : ''}`}>
@@ -1604,6 +1515,7 @@ function ReviewScreen({
                 suppressContentEditableWarning
                 spellCheck={false}
                 onInput={(event) => {
+                  setFullBatchUndo([]);
                   editorInputRevisionRef.current += 1;
                   editorDirtyRef.current = true;
                   setSaved(false);
@@ -1632,7 +1544,7 @@ function ReviewScreen({
                 <AnnotatedArticle
                   content={visibleContent}
                   suggestions={fullSuggestions}
-                  showAnnotations={suggestionTab === 'full'}
+                  showAnnotations={!isViewingHistory && suggestionTab === 'full'}
                   activeId={activeId}
                   onSelect={selectSuggestion}
                 />
@@ -1647,7 +1559,7 @@ function ReviewScreen({
             )}
           </div>
 
-          {view === 'annotated' ? (
+          {view === 'annotated' && !isViewingHistory ? (
             <aside className="suggestions panel">
               <div
                 className="suggestion-tabs"
@@ -1811,16 +1723,27 @@ function ReviewScreen({
               ) : null}
               {suggestionTab === 'full' && !isViewingHistory ? (
                 <div className="full-suggestion-actions">
-                  <button type="button" className="button primary full-review-button" disabled={hasPendingFullSuggestions || isFinal || Boolean(busy)} onClick={continueReview} title={hasPendingFullSuggestions ? '请先接受或忽略当前待处理的全文建议' : undefined}>
+                  <button type="button" className="button primary full-review-button" disabled={Boolean(fullSuggestions.length) || isFinal || Boolean(busy)} onClick={continueReview} title={fullReviewHint || undefined} aria-describedby={fullReviewHint && !isFinal ? 'full-review-hint' : undefined}>
                     {busy === 'review' ? <LoaderCircle className="spin" /> : <WandSparkles />} AI修改
                   </button>
-                  <button type="button" className="button secondary" disabled={!fullSuggestions.length || isFinal || Boolean(busy)} onClick={acceptAll}>
-                    <Check /> 接受全部
-                  </button>
-                  <button type="button" className="button ghost danger" disabled={!fullSuggestions.length || isFinal || Boolean(busy)} onClick={ignoreAll}>
-                    <X /> 忽略全部
-                  </button>
+                  {lastFullBatch ? (
+                    <button type="button" className="button secondary" disabled={isFinal || Boolean(busy)} onClick={() => applyFullBatch(lastFullBatch.action)}>
+                      <Undo2 />撤销全部
+                    </button>
+                  ) : (
+                    <>
+                      <button type="button" className="button secondary" disabled={!fullSuggestions.length || isFinal || Boolean(busy)} onClick={() => applyFullBatch('accepted')}>
+                        <Check />接受全部
+                      </button>
+                      <button type="button" className="button ghost danger" disabled={!fullSuggestions.length || isFinal || Boolean(busy)} onClick={() => applyFullBatch('ignored')}>
+                        <X />忽略全部
+                      </button>
+                    </>
+                  )}
                 </div>
+              ) : null}
+              {suggestionTab === 'full' && !isViewingHistory && !isFinal && fullReviewHint ? (
+                <p className="full-review-hint" id="full-review-hint" role="status">{fullReviewHint}</p>
               ) : null}
               {suggestionTab === 'full' ? (
               <div className="suggestion-list">
@@ -1829,33 +1752,48 @@ function ReviewScreen({
                   const expanded = fullSuggestionExpansion.get(`${visibleSuggestionScope}:${visibleVersion}:${suggestion.id}`) ?? !resolved;
                   return (
                     <article key={suggestion.id} className={`suggestion-card is-${suggestion.status} ${activeId === suggestion.id ? 'is-active' : ''} ${expanded ? '' : 'is-collapsed'}`}>
-                      <div className={`suggestion-toolbar ${isViewingHistory ? 'is-readonly' : ''}`}>
+                      <div className={`suggestion-toolbar ${isViewingHistory ? 'is-readonly' : resolved ? 'has-undo-action' : ''}`}>
                         <i className="suggestion-index">{String(index + 1).padStart(2, '0')}</i>
                         <button type="button" className="suggestion-meta-compact" onClick={() => setActiveId(suggestion.id)}>
                           <span>{suggestion.kind}</span><em>{suggestion.location}</em>
                         </button>
                         {!isViewingHistory ? (
                           <div className="suggestion-icon-actions">
-                            <button
-                              type="button"
-                              className={`suggestion-action accept-action ${suggestion.status === 'accepted' ? 'is-selected' : ''}`}
-                              disabled={isFinal || Boolean(busy) || suggestion.status === 'accepted'}
-                              onClick={() => updateSuggestion(suggestion.id, 'accepted')}
-                              aria-label="接受建议"
-                              title="接受建议"
-                            >
-                              <Check />
-                            </button>
-                            <button
-                              type="button"
-                              className={`suggestion-action ignore-action ${suggestion.status === 'ignored' ? 'is-selected' : ''}`}
-                              disabled={isFinal || Boolean(busy) || suggestion.status === 'ignored'}
-                              onClick={() => updateSuggestion(suggestion.id, 'ignored')}
-                              aria-label="忽略建议"
-                              title="忽略建议"
-                            >
-                              <X />
-                            </button>
+                            {resolved ? (
+                              <button
+                                type="button"
+                                className="suggestion-action undo-action"
+                                disabled={isFinal || Boolean(busy)}
+                                onClick={() => updateSuggestion(suggestion.id, suggestion.status === 'accepted' ? 'accepted' : 'ignored')}
+                                aria-label={suggestion.status === 'accepted' ? '撤销接受建议' : '撤销忽略建议'}
+                                title={suggestion.status === 'accepted' ? '撤销接受建议' : '撤销忽略建议'}
+                              >
+                                <Undo2 />
+                              </button>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  className="suggestion-action accept-action"
+                                  disabled={isFinal || Boolean(busy)}
+                                  onClick={() => updateSuggestion(suggestion.id, 'accepted')}
+                                  aria-label="接受建议"
+                                  title="接受建议"
+                                >
+                                  <Check />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="suggestion-action ignore-action"
+                                  disabled={isFinal || Boolean(busy)}
+                                  onClick={() => updateSuggestion(suggestion.id, 'ignored')}
+                                  aria-label="忽略建议"
+                                  title="忽略建议"
+                                >
+                                  <X />
+                                </button>
+                              </>
+                            )}
                           </div>
                         ) : (
                           <div className="suggestion-readonly-actions">
@@ -1909,14 +1847,9 @@ function ReviewScreen({
           </div>
           <div className={`review-bottom-actions ${isViewingHistory ? 'is-history' : ''}`}>
           {isViewingHistory ? (
-            <>
-              <button type="button" className="button secondary" disabled={Boolean(busy)} onClick={() => setViewedVersion(null)}>
-                <ChevronRight /> 返回{isFinal ? '定稿正文' : '当前草稿'}
-              </button>
-              <button type="button" className="button primary" disabled={Boolean(busy) || !saved} onClick={() => void restoreViewedVersion()} title={!saved ? '请先保存当前工作稿' : undefined}>
-                {busy === 'restore' ? <LoaderCircle className="spin" /> : <RotateCcw />} 恢复为草稿
-              </button>
-            </>
+            <button type="button" className="button primary" disabled={Boolean(busy) || !saved} onClick={() => void restoreViewedVersion()} title={!saved ? '请先保存当前工作稿' : undefined}>
+              {busy === 'restore' ? <LoaderCircle className="spin" /> : <RotateCcw />} 恢复为草稿
+            </button>
           ) : (
             <>
               <button type="button" className="button secondary" title="保存草稿（Ctrl+S / ⌘S）" disabled={isFinal || Boolean(busy)} onClick={() => void persist()}>
@@ -2236,8 +2169,6 @@ function SettingsScreen({
           <CommonTagsEditor tags={form.commonTags} onChange={(tags) => update('commonTags', tags)} />
         </div>
 
-        <AppUpdateSettings />
-
         <div className="settings-panel prompt-settings panel">
           <div className="section-title"><strong>作文批改提示词</strong></div>
           <label>
@@ -2246,6 +2177,8 @@ function SettingsScreen({
             <small className="field-note">所有作文共用这些输出规则。每篇作文还可以单独写批改提示词，批改时会一起提交。</small>
           </label>
         </div>
+
+        <AppUpdateSettings />
       </div>
 
       <footer className="settings-footer">

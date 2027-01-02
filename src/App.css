@@ -1775,7 +1775,8 @@ button.version-node:hover {
   height: auto;
 }
 
-.review-grid.mode-preview {
+.review-grid.mode-preview,
+.review-grid.is-history {
   grid-template-columns: minmax(0, 1fr);
 }
 
@@ -4238,7 +4239,18 @@ label textarea,
   margin-inline-end: auto;
 }
 
-.review-grid:not(.mode-preview) {
+.full-review-hint {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--ui-border-soft);
+  color: var(--ui-text-secondary);
+  background: var(--ui-accent-soft);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.review-grid:not(.mode-preview):not(.is-history) {
   grid-template-columns: minmax(0, 1fr) minmax(420px, 460px);
 }
 
@@ -4612,6 +4624,14 @@ label textarea,
   grid-template-columns: 38px minmax(0, 1fr) 70px;
 }
 
+.suggestion-toolbar.has-undo-action {
+  grid-template-columns: 38px minmax(0, 1fr) 40px;
+}
+
+.suggestion-toolbar.has-undo-action .suggestion-icon-actions {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .suggestion-index,
 .suggestion-icon-actions,
 .suggestion-readonly-actions,
@@ -4644,6 +4664,11 @@ label textarea,
 
 .suggestion-action {
   color: var(--ui-text-secondary);
+}
+
+.suggestion-action.undo-action:hover {
+  color: var(--ui-accent-strong);
+  background: var(--ui-accent-soft);
 }
 
 .suggestion-action svg {
@@ -4721,7 +4746,7 @@ label textarea,
 }
 
 @media (max-width: 1260px) {
-  .review-grid:not(.mode-preview) {
+  .review-grid:not(.mode-preview):not(.is-history) {
     grid-template-columns: minmax(0, 1fr) 380px;
   }
 }
