@@ -9,6 +9,7 @@ import {
   decideRelease,
   parseCliVersion,
   parseGitHubRepo,
+  parseLatestReleaseRedirect,
   parseRemoteTags,
   parseRequestedVersion,
   readProjectVersions,
@@ -103,6 +104,11 @@ test('GitHub remotes and annotated tags are parsed for release checks', () => {
     [...parseRemoteTags('abc refs/tags/v0.1.22\ndef refs/tags/v0.1.22^{}\n')],
     ['v0.1.22'],
   );
+  assert.equal(
+    parseLatestReleaseRedirect('https://github.com/chao1986/yifan-writing-app/releases/tag/v0.1.22'),
+    'v0.1.22',
+  );
+  assert.equal(parseLatestReleaseRedirect('https://github.com/chao1986/yifan-writing-app/releases'), null);
 });
 
 test('release updates every version file together', () => {

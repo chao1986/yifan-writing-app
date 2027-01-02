@@ -69,6 +69,13 @@ export function parseRemoteTags(lsRemoteOutput) {
   return tags;
 }
 
+export function parseLatestReleaseRedirect(location) {
+  if (!location) return null;
+  const match = /\/releases\/tag\/(v?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:[/?#]|$)/.exec(location);
+  if (!match) return null;
+  return match[1].startsWith('v') ? match[1] : `v${match[1]}`;
+}
+
 export function decideRelease({ currentVersion, remoteTags, latestPublicTag, requestedVersion = null }) {
   if (requestedVersion) {
     const tag = `v${requestedVersion}`;
@@ -162,14 +169,18 @@ function git(root, args, options) {
 }
 
 async function fetchLatestPublicTag(owner, repo) {
-  const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'yifan-writing-app-release' };
-  const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`https://api.github.com/repos/${owner}/${repo}/releases/latest`, { headers });
+  const response = await fetch(`https://github.com/${owner}/${repo}/releases/latest`, {
+    redirect: 'manual',
+    headers: { Accept: 'text/html', 'User-Agent': 'yifan-writing-app-release' },
+  });
   if (response.status === 404) return null;
-  if (!response.ok) throw new Error(`无法查询 GitHub 最新 Release：HTTP ${response.status}`);
-  const release = await response.json();
-  return typeof release.tag_name === 'string' ? release.tag_name : null;
+  if (response.status >= 300 && response.status < 400) {
+    const location = response.headers.get('location') || '';
+    const tag = parseLatestReleaseRedirect(location);
+    if (tag) return tag;
+    if (/\/releases\/?$/.test(new URL(location, 'https://github.com').pathname)) return null;
+  }
+  throw new Error(`无法查询 GitHub 最新 Release：HTTP ${response.status}`);
 }
 
 function assertReadyToRelease(root) {
