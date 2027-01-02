@@ -155,3 +155,24 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/update-manifest/latest.json"
           node scripts/validate-release.mjs --manifest "$RELEASE_TAG" "$RUNNER_TEMP/update-manifest/latest.json"
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest=true --jq .html_url
+
+  notify:
+    name: Notify DingTalk
+    needs: [prepare, build, publish]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Send release result to DingTalk
+        continue-on-error: true
+        env:
+          DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+          RELEASE_RESULTS: ${{ toJSON(needs) }}
+        run: node scripts/notify-dingtalk.mjs

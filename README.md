@@ -47,6 +47,8 @@ npm run tauri build
 
 功能代码提交后，用 `npm run release` 发布新版本；也可指定版本，例如 `npm run release -- 0.1.30`。不指定时默认递增补丁号。脚本会检查、测试、同步版本、打标签并推送，从而触发 GitHub 自动打包。
 
+GitHub 发布流程会在准备、多平台构建和正式发布结束后，通过钉钉群机器人发送一条汇总通知；失败或上游任务未执行也会通知。成功通知包含安装包下载页，其他状态提供构建日志链接。在仓库 Actions Secrets 配置 `DINGTALK_WEBHOOK`（完整机器人 Webhook）和 `DINGTALK_SECRET`（加签密钥），机器人安全设置启用加签。通知请求限时 15 秒，发送失败会在 Actions 中显示警告，不影响已经完成的发布；日志不输出 Webhook、密钥或签名。
+
 ## 首次使用
 
 1. 打开“设置”。
