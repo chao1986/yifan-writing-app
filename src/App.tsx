@@ -609,7 +609,7 @@ function LibraryScreen({
                 </div>
               </div>
               <div className="table-meta">
-                <FileStack /> {essay.currentVersion} 稿
+                <FileStack /> {essay.currentVersion ? `${essay.currentVersion} 稿` : '草稿'}
               </div>
               <div className={`status-chip ${essay.status === '已定稿' ? 'is-final' : ''}`}>
                 {essay.status === '已定稿' ? <CheckCircle2 /> : <CircleDot />}
@@ -748,9 +748,11 @@ function NewEssayScreen({
         essayId: saved.metadata.id,
         title,
         content,
+        version: saved.metadata.currentVersion,
+        suggestions: saved.suggestions,
       });
       onReview(reviewed);
-      notify({ tone: 'success', title: `第 ${reviewed.metadata.currentVersion} 版批改完成` });
+      notify({ tone: 'success', title: '全文批改完成' });
     } catch (error) {
       notify({ tone: 'error', title: 'AI 批改失败', detail: getErrorMessage(error) });
     } finally {
@@ -852,6 +854,7 @@ function NewEssayScreen({
 
 function ReviewScreen({
   initial,
+  initialSaved,
   commonTags,
   availableTags,
   onBack,
@@ -859,6 +862,7 @@ function ReviewScreen({
   notify,
 }: {
   initial: EssayDetail;
+  initialSaved: boolean;
   commonTags: string[];
   availableTags: string[];
   onBack: () => void;
@@ -877,14 +881,15 @@ function ReviewScreen({
     initial.metadata.status === '已定稿' ? 'preview' : 'annotated',
   );
   const [activeId, setActiveId] = useState(initial.suggestions[0]?.id ?? '');
-  const [saved, setSaved] = useState(true);
+  const [saved, setSaved] = useState(initialSaved);
   const [versions, setVersions] = useState<EssayVersionSummary[]>([]);
+  const [versionsLoading, setVersionsLoading] = useState(true);
   const [viewedVersion, setViewedVersion] = useState<EssayVersionDetail | null>(null);
   const [localInstruction, setLocalInstruction] = useState('');
   const [fullSuggestionExpansion, setFullSuggestionExpansion] = useState<Map<string, boolean>>(() => new Map());
   const [hiddenFullSuggestions, setHiddenFullSuggestions] = useState<Set<string>>(() => new Set(
     initial.suggestions.filter((item) => !isLocalSuggestion(item) && item.status !== 'pending')
-      .map((item) => `${initial.metadata.currentVersion}:${item.id}`),
+      .map((item) => `draft:${initial.metadata.currentVersion}:${item.id}`),
   ));
   const [versionsCollapsed, setVersionsCollapsed] = useState(false);
   const [editingTags, setEditingTags] = useState(false);
@@ -906,14 +911,19 @@ function ReviewScreen({
   const isFinal = detail.metadata.status === '已定稿';
   const requirements = detail.metadata.requirements;
   const reviewPrompt = detail.metadata.reviewPrompt ?? '';
-  const isViewingHistory = Boolean(viewedVersion && !viewedVersion.isCurrent);
+  const isViewingHistory = Boolean(viewedVersion);
+  const editorLocked = isFinal || isViewingHistory || busy === 'review' || busy === 'new-version' || busy === 'final';
   const visibleContent = isViewingHistory ? viewedVersion!.content : content;
   const visibleSuggestions = isViewingHistory ? viewedVersion!.suggestions : suggestions;
   const visibleVersion = isViewingHistory ? viewedVersion!.version : detail.metadata.currentVersion;
+  const visibleSuggestionScope = isViewingHistory ? 'snapshot' : 'draft';
+  const hasPendingFullSuggestions = suggestions.some((item) => !isLocalSuggestion(item) && item.status === 'pending');
+  const hasVisiblePendingFullSuggestions = visibleSuggestions.some((item) => !isLocalSuggestion(item) && item.status === 'pending');
   const fullSuggestions = useMemo(
     () => visibleSuggestions.filter((suggestion) => !isLocalSuggestion(suggestion)
-      && !hiddenFullSuggestions.has(`${visibleVersion}:${suggestion.id}`)),
-    [visibleSuggestions, visibleVersion, hiddenFullSuggestions],
+      && hasVisiblePendingFullSuggestions
+      && !hiddenFullSuggestions.has(`${visibleSuggestionScope}:${visibleVersion}:${suggestion.id}`)),
+    [visibleSuggestions, visibleVersion, visibleSuggestionScope, hasVisiblePendingFullSuggestions, hiddenFullSuggestions],
   );
   const hasCompletedFullSuggestions = visibleSuggestions.some((suggestion) => !isLocalSuggestion(suggestion)
     && suggestion.status !== 'pending');
@@ -937,10 +947,13 @@ function ReviewScreen({
   });
 
   const refreshVersions = useCallback(async () => {
+    setVersionsLoading(true);
     try {
       setVersions(await desktopApi.listEssayVersions(detail.metadata.id));
     } catch (error) {
       notify({ tone: 'error', title: '版本列表加载失败', detail: getErrorMessage(error) });
+    } finally {
+      setVersionsLoading(false);
     }
   }, [detail.metadata.id, notify]);
 
@@ -993,16 +1006,16 @@ function ReviewScreen({
   const collapseFullSuggestions = (ids: string[]) => {
     setFullSuggestionExpansion((current) => {
       const next = new Map(current);
-      ids.forEach((id) => next.set(`${detail.metadata.currentVersion}:${id}`, false));
+      ids.forEach((id) => next.set(`draft:${detail.metadata.currentVersion}:${id}`, false));
       return next;
     });
   };
 
-  const hideSavedFullSuggestions = (items: ReviewSuggestion[], version: number) => {
+  const hideSavedFullSuggestions = (items: ReviewSuggestion[], version: number, snapshot = false) => {
     setHiddenFullSuggestions((current) => new Set([
       ...current,
       ...items.filter((item) => !isLocalSuggestion(item) && item.status !== 'pending')
-        .map((item) => `${version}:${item.id}`),
+        .map((item) => `${snapshot ? 'snapshot' : 'draft'}:${version}:${item.id}`),
     ]));
   };
 
@@ -1190,7 +1203,7 @@ function ReviewScreen({
     if (!suggestion) return;
     setFullSuggestionExpansion((current) => {
       const next = new Map(current);
-      const key = `${visibleVersion}:${id}`;
+      const key = `${visibleSuggestionScope}:${visibleVersion}:${id}`;
       const expanded = current.get(key) ?? suggestion.status === 'pending';
       next.set(key, !expanded);
       return next;
@@ -1282,15 +1295,12 @@ function ReviewScreen({
   };
 
   const openVersion = async (version: EssayVersionSummary) => {
+    if (busy) return;
     readCurrentDraft();
-    if (version.isCurrent) {
-      setViewedVersion(null);
-      return;
-    }
     setBusy('version');
     try {
       const loaded = await desktopApi.loadEssayVersion(detail.metadata.id, version.version);
-      hideSavedFullSuggestions(loaded.suggestions, loaded.version);
+      hideSavedFullSuggestions(loaded.suggestions, loaded.version, true);
       setViewedVersion(loaded);
       setActiveId(loaded.suggestions[0]?.id ?? '');
       setView('annotated');
@@ -1325,7 +1335,7 @@ function ReviewScreen({
       hideSavedFullSuggestions(savedDetail.suggestions, savedDetail.metadata.currentVersion);
       setSaved(editorInputRevisionRef.current === revision);
       await refreshVersions();
-      notify({ tone: 'success', title: `第 ${savedDetail.metadata.currentVersion} 版草稿已保存` });
+      notify({ tone: 'success', title: '草稿已保存' });
     } catch (error) {
       notify({ tone: 'error', title: '保存失败', detail: getErrorMessage(error) });
     } finally {
@@ -1336,7 +1346,7 @@ function ReviewScreen({
   useSaveShortcut(() => persist(true));
 
   const saveAsNewVersion = async () => {
-    if (isFinal || isViewingHistory) return;
+    if (busy || isFinal || isViewingHistory) return;
     setBusy('new-version');
     try {
       const next = await desktopApi.saveAsNewVersion({
@@ -1348,6 +1358,7 @@ function ReviewScreen({
       setDetail(next);
       setContent(next.content);
       setSuggestions(next.suggestions);
+      hideSavedFullSuggestions(next.suggestions, next.metadata.currentVersion);
       setActiveId('');
       setViewedVersion(null);
       clearLocalEdit();
@@ -1362,7 +1373,7 @@ function ReviewScreen({
   };
 
   const restoreViewedVersion = async () => {
-    if (!viewedVersion || viewedVersion.isCurrent) return;
+    if (busy || !viewedVersion) return;
     if (!saved) {
       notify({ tone: 'error', title: '请先保存当前修改', detail: '保存后再恢复历史版本，避免当前工作稿丢失。' });
       return;
@@ -1378,7 +1389,7 @@ function ReviewScreen({
       clearLocalEdit();
       setSaved(true);
       await refreshVersions();
-      notify({ tone: 'success', title: `已从第 ${viewedVersion.version} 版恢复为第 ${restored.metadata.currentVersion} 版`, detail: '原有版本没有被覆盖。' });
+      notify({ tone: 'success', title: `已将第 ${viewedVersion.version} 版恢复到当前草稿`, detail: '已保存的版本保持不变。' });
     } catch (error) {
       notify({ tone: 'error', title: '恢复版本失败', detail: getErrorMessage(error) });
     } finally {
@@ -1387,25 +1398,33 @@ function ReviewScreen({
   };
 
   const continueReview = async () => {
-    if (!saved || isFinal) return;
+    if (busy || isFinal || isViewingHistory || hasPendingFullSuggestions) return;
+    const currentContent = readCurrentDraft();
+    if (!currentContent.trim()) {
+      notify({ tone: 'error', title: '请先填写作文正文' });
+      return;
+    }
     setBusy('review');
     try {
       const reviewed = await desktopApi.reviewEssay({
         essayId: detail.metadata.id,
         title: detail.metadata.title,
-        content,
+        content: currentContent,
+        version: detail.metadata.currentVersion,
+        suggestions,
       });
       setDetail(reviewed);
       setContent(reviewed.content);
       setSuggestions(reviewed.suggestions);
+      setHiddenFullSuggestions(new Set());
+      setFullSuggestionExpansion(new Map());
       setActiveId(reviewed.suggestions[0]?.id ?? '');
       setSuggestionTab('full');
       setViewedVersion(null);
       clearLocalEdit();
-      setSaved(true);
+      setSaved(false);
       setView('annotated');
-      await refreshVersions();
-      notify({ tone: 'success', title: `第 ${reviewed.metadata.currentVersion} 版批改完成` });
+      notify({ tone: 'success', title: '全文批改完成' });
     } catch (error) {
       notify({ tone: 'error', title: '继续批改失败', detail: getErrorMessage(error) });
     } finally {
@@ -1414,6 +1433,7 @@ function ReviewScreen({
   };
 
   const finalize = async () => {
+    if (busy || isFinal || isViewingHistory) return;
     setBusy('final');
     try {
       const finalDetail = await desktopApi.finalizeEssay({
@@ -1423,6 +1443,9 @@ function ReviewScreen({
         suggestions,
       });
       setDetail(finalDetail);
+      setContent(finalDetail.content);
+      setSuggestions(finalDetail.suggestions);
+      hideSavedFullSuggestions(finalDetail.suggestions, finalDetail.metadata.currentVersion);
       setSaved(true);
       setViewedVersion(null);
       clearLocalEdit();
@@ -1506,45 +1529,39 @@ function ReviewScreen({
           </div>
           <div className={`version-section ${versionsCollapsed ? 'is-collapsed' : ''}`}>
           <button type="button" className="version-section-toggle" onClick={() => setVersionsCollapsed((current) => !current)}>
-            <div><strong>版本列表</strong><span>{versions.length || detail.metadata.currentVersion} 个正式版本</span></div>
+            <div><strong>版本列表</strong><span>{versions.length} 个已保存版本</span></div>
             {versionsCollapsed ? <ChevronDown /> : <ChevronUp />}
           </button>
           {!versionsCollapsed ? (
             <>
+              <button type="button" className={`current-draft-toggle ${!isViewingHistory ? 'is-active' : ''}`} disabled={Boolean(busy)} onClick={() => setViewedVersion(null)}>
+                <FileStack /><span>{isFinal ? '定稿正文' : '当前草稿'}</span>{!saved ? <small>未保存</small> : null}
+              </button>
               {isViewingHistory ? (
                 <div className="version-viewing-note"><CircleDot />正在查看第 {viewedVersion!.version} 版 · 只读</div>
               ) : null}
               <div className="version-list">
                 {versions.map((version) => {
-                  const selected = isViewingHistory
-                    ? viewedVersion?.version === version.version
-                    : version.isCurrent;
+                  const selected = viewedVersion?.version === version.version;
                   return (
                     <button
                       type="button"
                       key={version.version}
                       className={`version-node ${version.isCurrent ? 'is-live' : 'is-done'} ${selected ? 'is-selected' : ''}`}
-                      disabled={busy === 'version'}
+                      disabled={Boolean(busy)}
                       onClick={() => void openVersion(version)}
                     >
                       <i>{String(version.version).padStart(2, '0')}</i>
                       <div>
                         <strong>{version.label}</strong>
-                        <span>{version.isCurrent && !saved ? '有未保存修改' : formatDate(version.createdAt)}</span>
+                        <span>{formatDate(version.createdAt)}</span>
                       </div>
                       {selected ? <CircleDot /> : <ChevronRight />}
                     </button>
                   );
                 })}
-                {!versions.length && <LoaderCircle className="version-loader spin" />}
-              </div>
-              <div className="version-next">
-                <div className="version-line dashed" />
-                <div className="version-node is-future">
-                  <i>{String(detail.metadata.currentVersion + 1).padStart(2, '0')}</i>
-                  <div><strong>下一版本</strong><span>全篇批改或保存新版</span></div>
-                  <Plus />
-                </div>
+                {versionsLoading && <LoaderCircle className="version-loader spin" />}
+                {!versionsLoading && !versions.length ? <p className="version-empty">暂无保存版本</p> : null}
               </div>
             </>
           ) : null}
@@ -1580,8 +1597,9 @@ function ReviewScreen({
               <div
                 key={isViewingHistory ? `version-${viewedVersion!.version}` : content}
                 ref={editorRef}
-                className={`annotated-editor essay-copy essay-text ${isFinal || isViewingHistory ? 'is-locked' : ''}`}
-                contentEditable={!isFinal && !isViewingHistory ? 'plaintext-only' : false}
+                className={`annotated-editor essay-copy essay-text ${editorLocked ? 'is-locked' : ''}`}
+                contentEditable={!editorLocked ? 'plaintext-only' : false}
+                aria-busy={busy === 'review'}
                 aria-keyshortcuts="Control+s Meta+s"
                 suppressContentEditableWarning
                 spellCheck={false}
@@ -1593,7 +1611,7 @@ function ReviewScreen({
                 }}
                 onMouseUp={(event) => captureSelection(event.currentTarget)}
                 onKeyDown={(event) => {
-                  if (isFinal || isViewingHistory || event.target !== event.currentTarget
+                  if (editorLocked || event.target !== event.currentTarget
                     || !isParagraphIndentShortcut(event)) return;
                   if (indentEditableParagraph(event.currentTarget, event.key)) event.preventDefault();
                 }}
@@ -1793,6 +1811,9 @@ function ReviewScreen({
               ) : null}
               {suggestionTab === 'full' && !isViewingHistory ? (
                 <div className="full-suggestion-actions">
+                  <button type="button" className="button primary full-review-button" disabled={hasPendingFullSuggestions || isFinal || Boolean(busy)} onClick={continueReview} title={hasPendingFullSuggestions ? '请先接受或忽略当前待处理的全文建议' : undefined}>
+                    {busy === 'review' ? <LoaderCircle className="spin" /> : <WandSparkles />} AI修改
+                  </button>
                   <button type="button" className="button secondary" disabled={!fullSuggestions.length || isFinal || Boolean(busy)} onClick={acceptAll}>
                     <Check /> 接受全部
                   </button>
@@ -1805,7 +1826,7 @@ function ReviewScreen({
               <div className="suggestion-list">
                 {fullSuggestions.length ? fullSuggestions.map((suggestion, index) => {
                   const resolved = suggestion.status !== 'pending';
-                  const expanded = fullSuggestionExpansion.get(`${visibleVersion}:${suggestion.id}`) ?? !resolved;
+                  const expanded = fullSuggestionExpansion.get(`${visibleSuggestionScope}:${visibleVersion}:${suggestion.id}`) ?? !resolved;
                   return (
                     <article key={suggestion.id} className={`suggestion-card is-${suggestion.status} ${activeId === suggestion.id ? 'is-active' : ''} ${expanded ? '' : 'is-collapsed'}`}>
                       <div className={`suggestion-toolbar ${isViewingHistory ? 'is-readonly' : ''}`}>
@@ -1874,10 +1895,10 @@ function ReviewScreen({
                     <Sparkles />
                     <strong>{hasCompletedFullSuggestions ? '本轮建议已全部处理' : '暂无全文建议'}</strong>
                     <span>{hasCompletedFullSuggestions
-                      ? isViewingHistory ? '这个版本没有待处理的建议。' : '可以继续 AI 批改，或预览后定稿。'
+                      ? isViewingHistory ? '这个版本没有待处理的建议。' : isFinal ? '这篇作文已定稿。' : '可以再次点击“AI修改”，或预览后定稿。'
                       : isViewingHistory
                       ? '这个版本没有保存全文建议。'
-                      : isFinal ? '这篇作文没有全文批改建议。' : '点击下方“开始 AI”或“继续 AI”进行全文批改。'}</span>
+                      : isFinal ? '这篇作文没有全文批改建议。' : '点击上方“AI修改”生成全文建议。'}</span>
                   </div>
                 )}
               </div>
@@ -1890,10 +1911,10 @@ function ReviewScreen({
           {isViewingHistory ? (
             <>
               <button type="button" className="button secondary" disabled={Boolean(busy)} onClick={() => setViewedVersion(null)}>
-                <ChevronRight /> 返回当前版本
+                <ChevronRight /> 返回{isFinal ? '定稿正文' : '当前草稿'}
               </button>
               <button type="button" className="button primary" disabled={Boolean(busy) || !saved} onClick={() => void restoreViewedVersion()} title={!saved ? '请先保存当前工作稿' : undefined}>
-                {busy === 'restore' ? <LoaderCircle className="spin" /> : <RotateCcw />} 恢复为新版本
+                {busy === 'restore' ? <LoaderCircle className="spin" /> : <RotateCcw />} 恢复为草稿
               </button>
             </>
           ) : (
@@ -1904,11 +1925,7 @@ function ReviewScreen({
               <button type="button" className="button secondary" disabled={isFinal || Boolean(busy)} onClick={() => void saveAsNewVersion()}>
                 {busy === 'new-version' ? <LoaderCircle className="spin" /> : <FilePlus2 />} 保存新版
               </button>
-              <button type="button" className="button primary" disabled={!saved || isFinal || Boolean(busy)} onClick={continueReview}>
-                {busy === 'review' ? <LoaderCircle className="spin" /> : <WandSparkles />}
-                {suggestions.length ? '继续 AI' : '开始 AI'}
-              </button>
-              <button type="button" className="button finalize" disabled={!saved || isFinal || Boolean(busy)} onClick={finalize}>
+              <button type="button" className="button finalize" disabled={isFinal || Boolean(busy)} onClick={finalize}>
                 {busy === 'final' ? <LoaderCircle className="spin" /> : <ShieldCheck />}
                 {isFinal ? '已定稿' : '定稿'}
               </button>
@@ -2247,6 +2264,7 @@ export default function App() {
   const [availableTags, setAvailableTags] = useState<string[]>([]);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [activeEssay, setActiveEssay] = useState<EssayDetail | null>(null);
+  const [activeEssaySaved, setActiveEssaySaved] = useState(true);
   const [conversationEssay, setConversationEssay] = useState<EssaySummary | null>(null);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(true);
@@ -2333,6 +2351,7 @@ export default function App() {
     try {
       const detail = await desktopApi.loadEssay(essayId);
       setActiveEssay(detail);
+      setActiveEssaySaved(true);
       setScreen('review');
     } catch (error) {
       notify({ tone: 'error', title: '无法打开作文', detail: getErrorMessage(error) });
@@ -2386,7 +2405,7 @@ export default function App() {
             commonTags={settings.commonTags}
             availableTags={availableTags}
             onSaved={() => { void refreshEssays(query, selectedTags); void refreshTags(); }}
-            onReview={(detail) => { setActiveEssay(detail); setScreen('review'); }}
+            onReview={(detail) => { setActiveEssay(detail); setActiveEssaySaved(false); setScreen('review'); }}
             onNeedSettings={() => setScreen('settings')}
             notify={notify}
           />
@@ -2394,6 +2413,7 @@ export default function App() {
         {screen === 'review' && activeEssay ? (
           <ReviewScreen
             initial={activeEssay}
+            initialSaved={activeEssaySaved}
             commonTags={settings.commonTags}
             availableTags={availableTags}
             onBack={() => navigate('library')}

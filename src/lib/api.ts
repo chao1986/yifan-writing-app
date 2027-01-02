@@ -56,6 +56,8 @@ export const desktopApi = {
     essayId: string;
     title: string;
     content: string;
+    version: number;
+    suggestions: ReviewSuggestion[];
   }) => invoke<EssayDetail>('review_essay', { input }),
 
   requestLocalEdit: (input: {

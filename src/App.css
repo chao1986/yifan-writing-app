@@ -1480,6 +1480,47 @@ label textarea:focus {
   overflow: auto;
 }
 
+.current-draft-toggle {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 7px;
+  margin: 9px 7px 0;
+  padding: 10px 8px;
+  border: 1px solid var(--ui-border);
+  border-radius: 7px;
+  color: var(--ui-text-secondary);
+  background: var(--ui-surface-muted);
+  text-align: left;
+  font-size: 13px;
+}
+
+.current-draft-toggle.is-active {
+  color: var(--ui-accent-strong);
+  border-color: var(--ui-accent);
+  background: var(--ui-accent-soft);
+}
+
+.current-draft-toggle svg {
+  width: 15px;
+  height: 15px;
+}
+
+.current-draft-toggle span {
+  flex: 1;
+}
+
+.current-draft-toggle small,
+.version-empty {
+  color: var(--ui-text-muted);
+  font-size: 12px;
+}
+
+.version-empty {
+  margin: 8px 0;
+  text-align: center;
+}
+
 .version-viewing-note {
   display: flex;
   flex: 0 0 auto;
@@ -4181,7 +4222,7 @@ label textarea,
   display: flex;
   flex: 0 0 auto;
   justify-content: flex-end;
-  gap: 10px;
+  gap: 8px;
   padding: 12px;
   border-bottom: 1px solid var(--ui-border-soft);
 }
@@ -4191,6 +4232,10 @@ label textarea,
   height: 38px;
   padding: 0 12px;
   font-size: 14px;
+}
+
+.full-suggestion-actions .full-review-button {
+  margin-inline-end: auto;
 }
 
 .review-grid:not(.mode-preview) {

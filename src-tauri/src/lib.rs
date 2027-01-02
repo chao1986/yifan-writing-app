@@ -217,6 +217,10 @@ struct ReviewInput {
     essay_id: String,
     title: String,
     content: String,
+    #[serde(default)]
+    version: Option<u32>,
+    #[serde(default)]
+    suggestions: Option<Vec<ReviewSuggestion>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -272,9 +276,7 @@ where
     let suggestions = Vec::<ReviewSuggestion>::deserialize(deserializer)?;
     Ok(suggestions
         .into_iter()
-        .filter(|suggestion| {
-            !suggestion.id.starts_with("local-") && suggestion.kind != "局部修改"
-        })
+        .filter(|suggestion| !suggestion.id.starts_with("local-") && suggestion.kind != "局部修改")
         .collect())
 }
 
@@ -607,6 +609,42 @@ fn review_path(directory: &Path, version: u32) -> PathBuf {
     directory.join(format!("review-{version:02}.json"))
 }
 
+fn working_path(directory: &Path) -> PathBuf {
+    directory.join("working.md")
+}
+
+fn working_review_path(directory: &Path) -> PathBuf {
+    directory.join("working-review.json")
+}
+
+fn read_working_review(directory: &Path, version: u32) -> Vec<ReviewSuggestion> {
+    if !working_path(directory).exists() {
+        return read_review(directory, version);
+    }
+    fs::read_to_string(working_review_path(directory))
+        .ok()
+        .and_then(|content| serde_json::from_str::<ReviewFile>(&content).ok())
+        .map(|review| review.suggestions)
+        .unwrap_or_default()
+}
+
+fn write_working_state(
+    directory: &Path,
+    version: u32,
+    content: &str,
+    suggestions: &[ReviewSuggestion],
+) -> Result<(), String> {
+    fs::write(working_path(directory), content).map_err(|error| error.to_string())?;
+    write_json(
+        &working_review_path(directory),
+        &ReviewFile {
+            version,
+            created_at: now(),
+            suggestions: suggestions.to_vec(),
+        },
+    )
+}
+
 fn history_path(directory: &Path) -> PathBuf {
     directory.join("history.json")
 }
@@ -689,9 +727,7 @@ fn read_history(directory: &Path, metadata: &EssayMetadata) -> Result<EssayHisto
         let content = fs::read_to_string(path).map_err(|error| error.to_string())?;
         return serde_json::from_str(&content).map_err(|error| error.to_string());
     }
-    let history = rebuild_history(directory, metadata);
-    write_json(&path, &history)?;
-    Ok(history)
+    Ok(rebuild_history(directory, metadata))
 }
 
 fn append_history(
@@ -784,6 +820,8 @@ fn content_path(directory: &Path, metadata: &EssayMetadata) -> PathBuf {
     let final_path = directory.join("final.md");
     if metadata.status == "已定稿" && final_path.exists() {
         final_path
+    } else if working_path(directory).exists() {
+        working_path(directory)
     } else {
         draft_path(directory, metadata.current_version)
     }
@@ -862,14 +900,39 @@ fn build_local_edit_user_prompt(
     draft_text: &str,
     conversation: &[LocalEditExchange],
 ) -> String {
-    let draft = if draft_text.trim().is_empty() { selected_text } else { draft_text };
-    let exchanges = conversation.iter().enumerate().map(|(index, exchange)| {
-        format!("第 {} 轮要求：\n{}\n第 {} 轮改写结果：\n{}", index + 1, exchange.instruction, index + 1, exchange.replacement)
-    }).collect::<Vec<_>>().join("\n\n");
+    let draft = if draft_text.trim().is_empty() {
+        selected_text
+    } else {
+        draft_text
+    };
+    let exchanges = conversation
+        .iter()
+        .enumerate()
+        .map(|(index, exchange)| {
+            format!(
+                "第 {} 轮要求：\n{}\n第 {} 轮改写结果：\n{}",
+                index + 1,
+                exchange.instruction,
+                index + 1,
+                exchange.replacement
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
     format!(
         "{}\n\n【本次页面中该选区的对话】\n{}\n\n【本次局部修改】\n当前正文中的选区（仅用于定位替换范围）：\n{}\n\n【本轮修改基稿】\n{}\n\n用户的直接要求：\n{}\n\n请基于本轮修改基稿继续调整，结合前面各轮要求和结果，不要重新退回原稿。只改选区，不要扩写选区之外的内容，不要改变作文中的事实。必须返回选区的完整改写结果，不要只返回新增片段，也不要返回全文。必须保留当前选区中的回车位置、空行和段落结构，按原有换行逐行改写，不合并或拆分段落。",
-        build_review_user_prompt(title, requirements, review_prompt, content, &EssayHistory::default()),
-        if exchanges.is_empty() { "这是首次修改。" } else { &exchanges },
+        build_review_user_prompt(
+            title,
+            requirements,
+            review_prompt,
+            content,
+            &EssayHistory::default()
+        ),
+        if exchanges.is_empty() {
+            "这是首次修改。"
+        } else {
+            &exchanges
+        },
         selected_text,
         draft,
         instruction
@@ -880,9 +943,7 @@ fn version_label(metadata: &EssayMetadata, version: u32) -> String {
     if version == metadata.current_version && metadata.status == "已定稿" {
         "已定稿".to_string()
     } else if version == metadata.current_version {
-        "当前版本".to_string()
-    } else if version == 1 {
-        "原稿".to_string()
+        "最新保存".to_string()
     } else {
         "历史版本".to_string()
     }
@@ -894,13 +955,169 @@ fn version_created_at(
     history: &EssayHistory,
     version: u32,
 ) -> String {
-    history
-        .entries
-        .iter()
-        .find(|entry| entry.version == version)
-        .map(|entry| entry.created_at.clone())
-        .or_else(|| read_review_file(directory, version).map(|review| review.created_at))
+    read_review_file(directory, version)
+        .map(|review| review.created_at)
+        .or_else(|| {
+            history
+                .entries
+                .iter()
+                .find(|entry| entry.version == version)
+                .map(|entry| entry.created_at.clone())
+        })
         .unwrap_or_else(|| metadata.created_at.clone())
+}
+
+fn save_working_draft(
+    directory: &Path,
+    mut metadata: EssayMetadata,
+    content: String,
+    suggestions: Vec<ReviewSuggestion>,
+    action: &str,
+) -> Result<EssayDetail, String> {
+    if metadata.status == "已定稿" {
+        return Err("已定稿作文不能继续修改。".to_string());
+    }
+    ensure_non_empty(&metadata.title, &content)?;
+    // Read legacy history before creating a separate working draft.
+    read_history(directory, &metadata)?;
+    write_working_state(directory, metadata.current_version, &content, &suggestions)?;
+    write_prompt(
+        directory,
+        &metadata.title,
+        &metadata.requirements,
+        &metadata.review_prompt,
+    )?;
+    metadata.updated_at = now();
+    write_json(&metadata_path(directory), &metadata)?;
+    append_history(
+        directory,
+        &metadata,
+        history_entry(
+            metadata.current_version,
+            action,
+            &metadata,
+            &content,
+            suggestions.clone(),
+        ),
+    )?;
+    Ok(EssayDetail {
+        metadata,
+        content,
+        suggestions,
+    })
+}
+
+fn save_version_snapshot(
+    directory: &Path,
+    mut metadata: EssayMetadata,
+    content: String,
+    suggestions: Vec<ReviewSuggestion>,
+    finalize: bool,
+) -> Result<EssayDetail, String> {
+    if metadata.status == "已定稿" {
+        return Err("已定稿作文不能继续修改。".to_string());
+    }
+    ensure_non_empty(&metadata.title, &content)?;
+    let mut history = read_history(directory, &metadata)?;
+    let next_version = metadata
+        .current_version
+        .checked_add(1)
+        .ok_or_else(|| "版本数量超出范围。".to_string())?;
+    fs::write(draft_path(directory, next_version), &content).map_err(|error| error.to_string())?;
+    write_json(
+        &review_path(directory, next_version),
+        &ReviewFile {
+            version: next_version,
+            created_at: now(),
+            suggestions: suggestions.clone(),
+        },
+    )?;
+    write_working_state(directory, next_version, &content, &suggestions)?;
+    if finalize {
+        fs::write(directory.join("final.md"), &content).map_err(|error| error.to_string())?;
+    }
+    metadata.current_version = next_version;
+    metadata.status = if finalize { "已定稿" } else { "修改中" }.to_string();
+    metadata.updated_at = now();
+    write_prompt(
+        directory,
+        &metadata.title,
+        &metadata.requirements,
+        &metadata.review_prompt,
+    )?;
+    write_json(&metadata_path(directory), &metadata)?;
+    history.entries.push(history_entry(
+        next_version,
+        if finalize {
+            "定稿"
+        } else {
+            "手动保存为新版"
+        },
+        &metadata,
+        &content,
+        suggestions.clone(),
+    ));
+    write_json(&history_path(directory), &history)?;
+    Ok(EssayDetail {
+        metadata,
+        content,
+        suggestions,
+    })
+}
+
+fn restore_working_draft(
+    directory: &Path,
+    mut metadata: EssayMetadata,
+    version: u32,
+) -> Result<EssayDetail, String> {
+    if version == 0 || version > metadata.current_version {
+        return Err("作文版本不存在。".to_string());
+    }
+    let content =
+        fs::read_to_string(draft_path(directory, version)).map_err(|error| error.to_string())?;
+    metadata.status = "修改中".to_string();
+    save_working_draft(
+        directory,
+        metadata,
+        content,
+        Vec::new(),
+        &format!("从第 {version} 版恢复到草稿"),
+    )
+}
+
+fn prepare_full_review(
+    directory: &Path,
+    metadata: &EssayMetadata,
+    input: &ReviewInput,
+) -> Result<EssayHistory, String> {
+    if metadata.status == "已定稿" {
+        return Err("已定稿作文不能继续修改。".to_string());
+    }
+    if input
+        .version
+        .is_some_and(|version| version != metadata.current_version)
+    {
+        return Err("当前版本已发生变化，请重新打开作文。".to_string());
+    }
+    ensure_non_empty(&metadata.title, &input.content)?;
+    let mut suggestions = input
+        .suggestions
+        .clone()
+        .unwrap_or_else(|| read_working_review(directory, metadata.current_version));
+    suggestions.retain(|item| !item.id.starts_with("local-") && item.kind != "局部修改");
+    if suggestions.iter().any(|item| item.status == "pending") {
+        return Err("请先处理完当前全文建议，再继续 AI 批改。".to_string());
+    }
+    let mut history = read_history(directory, metadata)?;
+    // Unsaved decisions belong to this request's context, not a saved version.
+    history.entries.push(history_entry(
+        metadata.current_version,
+        "本轮全文批改上下文",
+        metadata,
+        &input.content,
+        suggestions,
+    ));
+    Ok(history)
 }
 
 fn normalize_suggestions(
@@ -1183,7 +1400,7 @@ fn save_new_draft(app: AppHandle, input: DraftInput) -> Result<EssayDetail, Stri
             requirements: input.requirements.trim().to_string(),
             review_prompt: input.review_prompt.trim().to_string(),
             status: "修改中".to_string(),
-            current_version: 1,
+            current_version: 0,
             created_at: timestamp.clone(),
             updated_at: timestamp,
         }
@@ -1193,34 +1410,8 @@ fn save_new_draft(app: AppHandle, input: DraftInput) -> Result<EssayDetail, Stri
 
     let directory = essay_directory(&settings, &metadata.id)?;
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    write_prompt(
-        &directory,
-        &metadata.title,
-        &metadata.requirements,
-        &metadata.review_prompt,
-    )?;
-    let content = input.content;
-    fs::write(draft_path(&directory, metadata.current_version), &content)
-        .map_err(|error| error.to_string())?;
-    write_json(&metadata_path(&directory), &metadata)?;
-    let suggestions = read_review(&directory, metadata.current_version);
-    append_history(
-        &directory,
-        &metadata,
-        history_entry(
-            metadata.current_version,
-            "保存草稿",
-            &metadata,
-            &content,
-            suggestions.clone(),
-        ),
-    )?;
-
-    Ok(EssayDetail {
-        suggestions,
-        content,
-        metadata,
-    })
+    let suggestions = read_working_review(&directory, metadata.current_version);
+    save_working_draft(&directory, metadata, input.content, suggestions, "保存草稿")
 }
 
 #[tauri::command]
@@ -1229,21 +1420,11 @@ async fn review_essay(app: AppHandle, input: ReviewInput) -> Result<EssayDetail,
     let settings = read_settings(&app)?;
     let api_key = get_api_key(&settings)?;
     let directory = essay_directory(&settings, &input.essay_id)?;
-    let mut metadata = read_metadata(&directory)?;
+    let metadata = read_metadata(&directory)?;
+    let history = prepare_full_review(&directory, &metadata, &input)?;
     let content = input.content;
     let requirements = metadata.requirements.clone();
     let review_prompt = metadata.review_prompt.clone();
-    let history = append_history(
-        &directory,
-        &metadata,
-        history_entry(
-            metadata.current_version,
-            "提交 AI 批改",
-            &metadata,
-            &content,
-            read_review(&directory, metadata.current_version),
-        ),
-    )?;
     let user_prompt = build_review_user_prompt(
         &metadata.title,
         &requirements,
@@ -1272,37 +1453,6 @@ async fn review_essay(app: AppHandle, input: ReviewInput) -> Result<EssayDetail,
     let model_review: ModelReview = serde_json::from_str(extract_json(&raw)?)
         .map_err(|error| format!("无法识别批改结果：{error}"))?;
     let suggestions = normalize_suggestions(&content, model_review.suggestions);
-
-    let next_version = metadata.current_version + 1;
-    fs::write(draft_path(&directory, next_version), &content).map_err(|error| error.to_string())?;
-    let review = ReviewFile {
-        version: next_version,
-        created_at: now(),
-        suggestions: suggestions.clone(),
-    };
-    write_json(&review_path(&directory, next_version), &review)?;
-
-    metadata.current_version = next_version;
-    metadata.status = "修改中".to_string();
-    metadata.updated_at = now();
-    write_prompt(
-        &directory,
-        &metadata.title,
-        &metadata.requirements,
-        &metadata.review_prompt,
-    )?;
-    write_json(&metadata_path(&directory), &metadata)?;
-    append_history(
-        &directory,
-        &metadata,
-        history_entry(
-            next_version,
-            "AI 返回修改建议",
-            &metadata,
-            &content,
-            suggestions.clone(),
-        ),
-    )?;
 
     Ok(EssayDetail {
         metadata,
@@ -1358,13 +1508,7 @@ async fn request_local_edit(
         "{}\n\n你现在执行局部修改任务。必须保留学生的真实经历、立意和语言水平，只改用户选中的文字并遵循用户的直接要求。严格返回 JSON：{{\"replacement\":\"可直接替换选区的文字\",\"reason\":\"一句话说明如何满足要求\"}}。不要返回 Markdown。",
         settings.review_prompt.trim()
     );
-    let raw = request_chat(
-        &settings,
-        &api_key,
-        system_prompt,
-        user_prompt,
-    )
-    .await?;
+    let raw = request_chat(&settings, &api_key, system_prompt, user_prompt).await?;
     let parsed: LocalEditResponse = serde_json::from_str(extract_json(&raw)?)
         .map_err(|error| format!("无法识别局部修改结果：{error}"))?;
     let fallback = parsed.suggestions.into_iter().next();
@@ -1402,15 +1546,11 @@ async fn request_local_edit(
     Ok(suggestion)
 }
 
-#[tauri::command]
-fn list_essay_versions(
-    app: AppHandle,
-    essay_id: String,
+fn saved_versions(
+    directory: &Path,
+    metadata: &EssayMetadata,
 ) -> Result<Vec<EssayVersionSummary>, String> {
-    let settings = read_settings(&app)?;
-    let directory = essay_directory(&settings, &essay_id)?;
-    let metadata = read_metadata(&directory)?;
-    let history = read_history(&directory, &metadata)?;
+    let history = read_history(directory, metadata)?;
     let mut versions = Vec::new();
     for version in 1..=metadata.current_version {
         let path = draft_path(&directory, version);
@@ -1430,6 +1570,17 @@ fn list_essay_versions(
     }
     versions.sort_by(|left, right| right.version.cmp(&left.version));
     Ok(versions)
+}
+
+#[tauri::command]
+fn list_essay_versions(
+    app: AppHandle,
+    essay_id: String,
+) -> Result<Vec<EssayVersionSummary>, String> {
+    let settings = read_settings(&app)?;
+    let directory = essay_directory(&settings, &essay_id)?;
+    let metadata = read_metadata(&directory)?;
+    saved_versions(&directory, &metadata)
 }
 
 #[tauri::command]
@@ -1507,206 +1658,53 @@ fn load_essay_version(
 fn save_as_new_version(app: AppHandle, input: RevisionInput) -> Result<EssayDetail, String> {
     let settings = read_settings(&app)?;
     let directory = essay_directory(&settings, &input.essay_id)?;
-    let mut metadata = read_metadata(&directory)?;
+    let metadata = read_metadata(&directory)?;
     if input.version != metadata.current_version {
         return Err("当前版本已发生变化，请重新打开作文。".to_string());
     }
-    if metadata.status == "已定稿" {
-        return Err("已定稿作文不能继续修改。".to_string());
-    }
-    let content = input.content;
-    if content.trim().is_empty() {
-        return Err("作文正文不能为空。".to_string());
-    }
-    let previous_review = ReviewFile {
-        version: input.version,
-        created_at: now(),
-        suggestions: input.suggestions.clone(),
-    };
-    write_json(&review_path(&directory, input.version), &previous_review)?;
-    append_history(
+    save_version_snapshot(
         &directory,
-        &metadata,
-        history_entry(
-            input.version,
-            "形成新版本前的修改",
-            &metadata,
-            &content,
-            input.suggestions,
-        ),
-    )?;
-
-    let next_version = metadata.current_version + 1;
-    fs::write(draft_path(&directory, next_version), &content).map_err(|error| error.to_string())?;
-    write_json(
-        &review_path(&directory, next_version),
-        &ReviewFile {
-            version: next_version,
-            created_at: now(),
-            suggestions: Vec::new(),
-        },
-    )?;
-    metadata.current_version = next_version;
-    metadata.status = "修改中".to_string();
-    metadata.updated_at = now();
-    write_prompt(
-        &directory,
-        &metadata.title,
-        &metadata.requirements,
-        &metadata.review_prompt,
-    )?;
-    write_json(&metadata_path(&directory), &metadata)?;
-    append_history(
-        &directory,
-        &metadata,
-        history_entry(
-            next_version,
-            "手动保存为新版",
-            &metadata,
-            &content,
-            Vec::new(),
-        ),
-    )?;
-
-    Ok(EssayDetail {
         metadata,
-        content,
-        suggestions: Vec::new(),
-    })
+        input.content,
+        input.suggestions,
+        false,
+    )
 }
 
 #[tauri::command]
 fn restore_essay_version(app: AppHandle, input: VersionTargetInput) -> Result<EssayDetail, String> {
     let settings = read_settings(&app)?;
     let directory = essay_directory(&settings, &input.essay_id)?;
-    let mut metadata = read_metadata(&directory)?;
-    if input.version == 0 || input.version > metadata.current_version {
-        return Err("作文版本不存在。".to_string());
-    }
-    if input.version == metadata.current_version {
-        return Err("当前已经是这个版本。".to_string());
-    }
-    let content = fs::read_to_string(draft_path(&directory, input.version))
-        .map_err(|error| error.to_string())?;
-    let next_version = metadata.current_version + 1;
-    fs::write(draft_path(&directory, next_version), &content).map_err(|error| error.to_string())?;
-    write_json(
-        &review_path(&directory, next_version),
-        &ReviewFile {
-            version: next_version,
-            created_at: now(),
-            suggestions: Vec::new(),
-        },
-    )?;
-    metadata.current_version = next_version;
-    metadata.status = "修改中".to_string();
-    metadata.updated_at = now();
-    write_json(&metadata_path(&directory), &metadata)?;
-    append_history(
-        &directory,
-        &metadata,
-        history_entry(
-            next_version,
-            &format!("从第 {} 版恢复", input.version),
-            &metadata,
-            &content,
-            Vec::new(),
-        ),
-    )?;
-
-    Ok(EssayDetail {
-        metadata,
-        content,
-        suggestions: Vec::new(),
-    })
+    let metadata = read_metadata(&directory)?;
+    restore_working_draft(&directory, metadata, input.version)
 }
 
 #[tauri::command]
 fn save_revision(app: AppHandle, input: RevisionInput) -> Result<EssayDetail, String> {
     let settings = read_settings(&app)?;
     let directory = essay_directory(&settings, &input.essay_id)?;
-    let mut metadata = read_metadata(&directory)?;
+    let metadata = read_metadata(&directory)?;
     if input.version != metadata.current_version {
         return Err("当前版本已发生变化，请重新打开作文。".to_string());
     }
-
-    ensure_non_empty(&metadata.title, &input.content)?;
-    let content = input.content;
-    fs::write(draft_path(&directory, input.version), &content)
-        .map_err(|error| error.to_string())?;
-    let review = ReviewFile {
-        version: input.version,
-        created_at: now(),
-        suggestions: input.suggestions.clone(),
-    };
-    write_json(&review_path(&directory, input.version), &review)?;
-    write_prompt(
+    save_working_draft(
         &directory,
-        &metadata.title,
-        &metadata.requirements,
-        &metadata.review_prompt,
-    )?;
-    metadata.updated_at = now();
-    write_json(&metadata_path(&directory), &metadata)?;
-    append_history(
-        &directory,
-        &metadata,
-        history_entry(
-            input.version,
-            "保存修改",
-            &metadata,
-            &content,
-            input.suggestions.clone(),
-        ),
-    )?;
-
-    Ok(EssayDetail {
         metadata,
-        content,
-        suggestions: input.suggestions,
-    })
+        input.content,
+        input.suggestions,
+        "保存修改",
+    )
 }
 
 #[tauri::command]
 fn finalize_essay(app: AppHandle, input: RevisionInput) -> Result<EssayDetail, String> {
     let settings = read_settings(&app)?;
     let directory = essay_directory(&settings, &input.essay_id)?;
-    let mut metadata = read_metadata(&directory)?;
+    let metadata = read_metadata(&directory)?;
     if input.version != metadata.current_version {
         return Err("当前版本已发生变化，请重新打开作文。".to_string());
     }
-
-    ensure_non_empty(&metadata.title, &input.content)?;
-    let content = input.content;
-    fs::write(draft_path(&directory, input.version), &content)
-        .map_err(|error| error.to_string())?;
-    fs::write(directory.join("final.md"), &content).map_err(|error| error.to_string())?;
-    let review = ReviewFile {
-        version: input.version,
-        created_at: now(),
-        suggestions: input.suggestions.clone(),
-    };
-    write_json(&review_path(&directory, input.version), &review)?;
-    metadata.status = "已定稿".to_string();
-    metadata.updated_at = now();
-    write_json(&metadata_path(&directory), &metadata)?;
-    append_history(
-        &directory,
-        &metadata,
-        history_entry(
-            input.version,
-            "定稿",
-            &metadata,
-            &content,
-            input.suggestions.clone(),
-        ),
-    )?;
-
-    Ok(EssayDetail {
-        metadata,
-        content,
-        suggestions: input.suggestions,
-    })
+    save_version_snapshot(&directory, metadata, input.content, input.suggestions, true)
 }
 
 #[tauri::command]
@@ -1830,7 +1828,7 @@ fn load_essay(app: AppHandle, essay_id: String) -> Result<EssayDetail, String> {
     let metadata = read_metadata(&directory)?;
     let content = fs::read_to_string(content_path(&directory, &metadata))
         .map_err(|error| error.to_string())?;
-    let suggestions = read_review(&directory, metadata.current_version);
+    let suggestions = read_working_review(&directory, metadata.current_version);
     Ok(EssayDetail {
         metadata,
         content,
@@ -1847,7 +1845,7 @@ fn update_essay_tags(app: AppHandle, input: EssayTagsInput) -> Result<EssayDetai
     write_json(&metadata_path(&directory), &metadata)?;
     let content = fs::read_to_string(content_path(&directory, &metadata))
         .map_err(|error| error.to_string())?;
-    let suggestions = read_review(&directory, metadata.current_version);
+    let suggestions = read_working_review(&directory, metadata.current_version);
     Ok(EssayDetail {
         metadata,
         content,
@@ -1858,6 +1856,303 @@ fn update_essay_tags(app: AppHandle, input: EssayTagsInput) -> Result<EssayDetai
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn version_test_essay() -> (PathBuf, EssayMetadata) {
+        let directory =
+            std::env::temp_dir().join(format!("yifan-version-test-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&directory).unwrap();
+        let metadata = EssayMetadata {
+            id: "essay-test".to_string(),
+            title: "版本测试".to_string(),
+            tags: Vec::new(),
+            requirements: "保留段落".to_string(),
+            review_prompt: "保持原意".to_string(),
+            status: "修改中".to_string(),
+            current_version: 0,
+            created_at: now(),
+            updated_at: now(),
+        };
+        (directory, metadata)
+    }
+
+    fn directory_contents(directory: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().to_string(),
+                    fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn review_suggestion(status: &str) -> ReviewSuggestion {
+        ReviewSuggestion {
+            id: "s01".to_string(),
+            kind: "错别字".to_string(),
+            original: "坚难".to_string(),
+            replacement: "艰难".to_string(),
+            reason: "更正错字".to_string(),
+            location: "第一段".to_string(),
+            occurrence: Some(0),
+            applied_occurrence: None,
+            status: status.to_string(),
+        }
+    }
+
+    #[test]
+    fn only_explicit_snapshots_and_finalization_add_versions() {
+        let (directory, metadata) = version_test_essay();
+        let draft = save_working_draft(
+            &directory,
+            metadata,
+            "初稿。\r\n\r\n　　第二段。".to_string(),
+            Vec::new(),
+            "保存草稿",
+        )
+        .unwrap();
+        assert!(
+            saved_versions(&directory, &draft.metadata)
+                .unwrap()
+                .is_empty()
+        );
+        let first = save_version_snapshot(
+            &directory,
+            draft.metadata,
+            draft.content.clone(),
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        let snapshot = directory_contents(&directory);
+        let changed = save_working_draft(
+            &directory,
+            first.metadata,
+            "手改草稿。\r\n\r\n　　第二段。".to_string(),
+            vec![review_suggestion("ignored")],
+            "保存修改",
+        )
+        .unwrap();
+        assert_eq!(changed.metadata.current_version, 1);
+        assert_eq!(
+            saved_versions(&directory, &changed.metadata).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            fs::read(draft_path(&directory, 1)).unwrap(),
+            snapshot["draft-01.md"]
+        );
+        assert_eq!(
+            fs::read(review_path(&directory, 1)).unwrap(),
+            snapshot["review-01.json"]
+        );
+        assert_eq!(
+            fs::read_to_string(content_path(&directory, &changed.metadata)).unwrap(),
+            changed.content
+        );
+        let final_detail = save_version_snapshot(
+            &directory,
+            changed.metadata,
+            changed.content.clone(),
+            changed.suggestions,
+            true,
+        )
+        .unwrap();
+        assert_eq!(final_detail.metadata.current_version, 2);
+        assert_eq!(final_detail.metadata.status, "已定稿");
+        let versions = saved_versions(&directory, &final_detail.metadata).unwrap();
+        assert_eq!(
+            versions
+                .iter()
+                .map(|version| version.version)
+                .collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        assert_eq!(
+            fs::read_to_string(directory.join("final.md")).unwrap(),
+            final_detail.content
+        );
+        assert!(
+            save_version_snapshot(
+                &directory,
+                final_detail.metadata,
+                final_detail.content,
+                Vec::new(),
+                true
+            )
+            .is_err()
+        );
+        assert!(!draft_path(&directory, 3).exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn repeated_full_reviews_use_unsaved_decisions_without_writing_drafts_or_versions() {
+        let (directory, metadata) = version_test_essay();
+        let saved = save_working_draft(
+            &directory,
+            metadata,
+            "路上很坚难。".to_string(),
+            vec![review_suggestion("pending")],
+            "保存草稿",
+        )
+        .unwrap();
+        let before = directory_contents(&directory);
+        for status in ["accepted", "ignored"] {
+            let input = ReviewInput {
+                essay_id: saved.metadata.id.clone(),
+                title: saved.metadata.title.clone(),
+                content: "　　刚刚编辑过的当前正文。\r\n\r\n第二段。".to_string(),
+                version: Some(0),
+                suggestions: Some(vec![review_suggestion(status)]),
+            };
+            let history = prepare_full_review(&directory, &saved.metadata, &input).unwrap();
+            let latest = history.entries.last().unwrap();
+            assert_eq!(latest.content, input.content);
+            assert_eq!(latest.suggestions[0].status, status);
+            assert_eq!(directory_contents(&directory), before);
+            assert!(
+                saved_versions(&directory, &saved.metadata)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn full_review_requires_resolved_full_suggestions_and_a_current_editable_draft() {
+        let (directory, mut metadata) = version_test_essay();
+        let mut input = ReviewInput {
+            essay_id: metadata.id.clone(),
+            title: metadata.title.clone(),
+            content: "当前正文。".to_string(),
+            version: Some(0),
+            suggestions: Some(vec![review_suggestion("pending")]),
+        };
+        assert!(
+            prepare_full_review(&directory, &metadata, &input)
+                .unwrap_err()
+                .contains("处理完")
+        );
+        input.suggestions = Some(vec![]);
+        input.version = Some(1);
+        assert!(
+            prepare_full_review(&directory, &metadata, &input)
+                .unwrap_err()
+                .contains("版本")
+        );
+        input.version = Some(0);
+        metadata.status = "已定稿".to_string();
+        assert!(
+            prepare_full_review(&directory, &metadata, &input)
+                .unwrap_err()
+                .contains("已定稿")
+        );
+        assert!(directory_contents(&directory).is_empty());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn legacy_version_files_remain_intact_when_saving_a_new_working_draft() {
+        let (directory, mut metadata) = version_test_essay();
+        metadata.current_version = 1;
+        fs::write(
+            draft_path(&directory, 1),
+            "旧版保存正文。\n\n　　原有缩进。",
+        )
+        .unwrap();
+        write_json(
+            &review_path(&directory, 1),
+            &ReviewFile {
+                version: 1,
+                created_at: now(),
+                suggestions: vec![review_suggestion("ignored")],
+            },
+        )
+        .unwrap();
+        write_json(&metadata_path(&directory), &metadata).unwrap();
+        let before = directory_contents(&directory);
+        assert_eq!(
+            content_path(&directory, &metadata),
+            draft_path(&directory, 1)
+        );
+        assert_eq!(read_working_review(&directory, 1)[0].status, "ignored");
+        let saved = save_working_draft(
+            &directory,
+            metadata,
+            "新工作草稿。".to_string(),
+            Vec::new(),
+            "保存修改",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(draft_path(&directory, 1)).unwrap(),
+            before["draft-01.md"]
+        );
+        assert_eq!(
+            fs::read(review_path(&directory, 1)).unwrap(),
+            before["review-01.json"]
+        );
+        assert_eq!(saved.metadata.current_version, 1);
+        assert_eq!(read_working_review(&directory, 1).len(), 0);
+        assert_eq!(
+            read_history(&directory, &saved.metadata).unwrap().entries[0].content,
+            "旧版保存正文。\n\n　　原有缩进。"
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn restoring_any_snapshot_only_replaces_the_working_draft() {
+        let (directory, metadata) = version_test_essay();
+        let first = save_version_snapshot(
+            &directory,
+            metadata,
+            "第一份。".to_string(),
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        let final_detail = save_version_snapshot(
+            &directory,
+            first.metadata,
+            "最后定稿。".to_string(),
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+        let before = directory_contents(&directory);
+        let restored = restore_working_draft(&directory, final_detail.metadata, 1).unwrap();
+        assert_eq!(restored.metadata.current_version, 2);
+        assert_eq!(restored.metadata.status, "修改中");
+        assert_eq!(restored.content, "第一份。");
+        assert_eq!(
+            saved_versions(&directory, &restored.metadata)
+                .unwrap()
+                .len(),
+            2
+        );
+        for name in [
+            "draft-01.md",
+            "review-01.json",
+            "draft-02.md",
+            "review-02.json",
+            "final.md",
+        ] {
+            assert_eq!(fs::read(directory.join(name)).unwrap(), before[name]);
+        }
+        let latest = restore_working_draft(&directory, restored.metadata, 2).unwrap();
+        assert_eq!(latest.content, "最后定稿。");
+        assert_eq!(latest.metadata.current_version, 2);
+        assert_eq!(
+            content_path(&directory, &latest.metadata),
+            working_path(&directory)
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn builds_compatible_chat_endpoint() {
@@ -2100,7 +2395,8 @@ mod tests {
         let input: LocalEditInput = serde_json::from_value(serde_json::json!({
             "essayId": "essay-test", "version": 2, "content": "原文。",
             "selectedText": "原文。", "instruction": "增加细节"
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(input.draft_text.is_empty());
         assert!(input.conversation.is_empty());
     }
@@ -2108,12 +2404,24 @@ mod tests {
     #[test]
     fn local_edit_prompt_keeps_the_conversation_and_the_chosen_reply_as_its_base() {
         let conversation = vec![
-            LocalEditExchange { instruction: "增加动作".to_string(), replacement: "第一种动作描写。".to_string() },
-            LocalEditExchange { instruction: "再加环境".to_string(), replacement: "第二种环境描写。".to_string() },
+            LocalEditExchange {
+                instruction: "增加动作".to_string(),
+                replacement: "第一种动作描写。".to_string(),
+            },
+            LocalEditExchange {
+                instruction: "再加环境".to_string(),
+                replacement: "第二种环境描写。".to_string(),
+            },
         ];
         let prompt = build_local_edit_user_prompt(
-            "雨夜", "写清楚经过", "保持学生语气", "原文。", "原文。",
-            "用第一种，但更简短", "第一种动作描写。", &conversation,
+            "雨夜",
+            "写清楚经过",
+            "保持学生语气",
+            "原文。",
+            "原文。",
+            "用第一种，但更简短",
+            "第一种动作描写。",
+            &conversation,
         );
         assert!(prompt.contains("第 1 轮要求：\n增加动作"));
         assert!(prompt.contains("第 1 轮改写结果：\n第一种动作描写。"));
@@ -2226,11 +2534,7 @@ mod tests {
             .collect();
         assert_eq!(
             addressed,
-            vec![
-                ("s01", Some(0)),
-                ("s02", Some(1)),
-                ("s04", Some(0)),
-            ]
+            vec![("s01", Some(0)), ("s02", Some(1)), ("s04", Some(0)),]
         );
     }
 
@@ -2324,7 +2628,8 @@ pub fn run() {
         .setup(|app| {
             #[cfg(desktop)]
             {
-                app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
+                app.handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())?;
                 app.handle().plugin(tauri_plugin_process::init())?;
             }
             Ok(())
