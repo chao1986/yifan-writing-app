@@ -37,13 +37,13 @@ if (method === 'GET' && endpoint?.includes('/releases?')) {
   if (data.listError) { console.error('gh: Forbidden (HTTP 403)'); process.exit(1); }
   process.stdout.write((data.releases || []).map(r => [r.id, r.tag_name, r.draft].join('\\t')).join('\\n'));
 } else if (method === 'POST' && endpoint === 'repos/owner/repo/releases') {
-  console.log(data.createdId || 42);
+  process.stdout.write(String(data.createdId || 42) + '\\n');
 } else if (method === 'GET' && endpoint === 'repos/owner/repo/releases/42/assets?per_page=100') {
-  if (data.assetId) console.log(data.assetId);
+  if (data.assetId) process.stdout.write(String(data.assetId) + '\\n');
 } else if (method === 'GET' && endpoint === 'repos/owner/repo/releases/assets/777') {
-  console.log(JSON.stringify(data.manifest));
+  process.stdout.write(JSON.stringify(data.manifest) + '\\n');
 } else if (method === 'PATCH' && endpoint === 'repos/owner/repo/releases/42') {
-  console.log('https://github.com/owner/repo/releases/tag/' + process.env.RELEASE_TAG);
+  process.stdout.write('https://github.com/owner/repo/releases/tag/' + process.env.RELEASE_TAG + '\\n');
 } else {
   console.error('unexpected GitHub call: ' + JSON.stringify(args)); process.exit(2);
 }
@@ -54,6 +54,7 @@ function runStep(name, data) {
   try {
     const bin = path.join(temporary, 'bin');
     fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(temporary, 'package.json'), '{"type":"commonjs"}\n');
     fs.writeFileSync(path.join(bin, 'gh'), mockGh, { mode: 0o700 });
     const fixture = path.join(temporary, 'fixture.json');
     const calls = path.join(temporary, 'calls.jsonl');
@@ -66,6 +67,7 @@ function runStep(name, data) {
         FIXTURE: fixture, CALLS: calls, RUNNER_TEMP: temporary,
         GITHUB_REPOSITORY: 'owner/repo', RELEASE_TAG: tag,
         RELEASE_ID: '42', GITHUB_OUTPUT: output,
+        FORCE_COLOR: '0', NO_COLOR: '1',
       },
     });
     return {
@@ -142,5 +144,6 @@ test('missing draft assets prevent publication', linuxStep, () => {
 test('an incomplete platform manifest cannot publish a draft', linuxStep, () => {
   const result = runStep(publish, { assetId: 777, manifest: { version, platforms: {} } });
   assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /缺少 darwin-aarch64 的签名或更新包/);
   assert.ok(!result.calls.some(call => call.method === 'PATCH'));
 });
